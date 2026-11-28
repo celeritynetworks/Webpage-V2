@@ -1,0 +1,5704 @@
+------formdata-undici-052155915904
+Content-Disposition: form-data; name="metadata"
+
+{"main_module":"functionsWorker-0.5872016870697137.js"}
+------formdata-undici-052155915904
+Content-Disposition: form-data; name="functionsWorker-0.5872016870697137.js"; filename="functionsWorker-0.5872016870697137.js"
+Content-Type: application/javascript+module
+
+var __defProp = Object.defineProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+
+// _shared/competition-verification.js
+var MAX_BODY_BYTES = 12 * 1024;
+var CODE_LIFETIME_SECONDS = 600;
+var SEND_WINDOW_SECONDS = 3600;
+var MAX_SENDS_PER_WINDOW = 5;
+var RESEND_COOLDOWN_SECONDS = 60;
+function isJsonRequest(request) {
+  const contentType3 = request.headers.get("content-type") || "";
+  return contentType3.split(";")[0].trim().toLowerCase() === "application/json";
+}
+__name(isJsonRequest, "isJsonRequest");
+async function readJsonBody(request) {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const declaredLength = Number(contentLength);
+    if (!Number.isSafeInteger(declaredLength) || declaredLength < 0 || declaredLength > MAX_BODY_BYTES) {
+      return { error: "too_large" };
+    }
+  }
+  if (!request.body) {
+    return { error: "invalid" };
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_BODY_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+        }
+        return { error: "too_large" };
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const body = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    );
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return { error: "invalid" };
+    }
+    return { body };
+  } catch {
+    return { error: "invalid" };
+  } finally {
+    reader.releaseLock();
+  }
+}
+__name(readJsonBody, "readJsonBody");
+function generateVerificationCode() {
+  const range = 4294967296;
+  const limit = Math.floor(range / 1e6) * 1e6;
+  const random = new Uint32Array(1);
+  do {
+    crypto.getRandomValues(random);
+  } while (random[0] >= limit);
+  return String(random[0] % 1e6).padStart(6, "0");
+}
+__name(generateVerificationCode, "generateVerificationCode");
+async function hashVerificationCode(secret, participantId, code) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`${participantId}:${code}`)
+  );
+  return Array.from(new Uint8Array(signature)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashVerificationCode, "hashVerificationCode");
+async function createPendingVerification(env, {
+  id,
+  participantId,
+  codeHash,
+  now,
+  mode
+}) {
+  if (!["registration", "login"].includes(mode)) {
+    throw new Error("Invalid verification mode.");
+  }
+  const verified = mode === "login" ? 1 : 0;
+  const result = await env.REGISTRATIONS.prepare(`
+    INSERT INTO competition_email_verifications (
+      id,
+      participant_id,
+      code_hash,
+      expires_at,
+      attempts,
+      last_sent_at,
+      consumed_at
+    )
+    SELECT ?, p.id, ?, ?, 0, ?, ?
+    FROM competition_participants p
+    WHERE p.id = ?
+      AND p.status = 'registered'
+      AND (
+        (? = 0 AND p.verified_at IS NULL)
+        OR
+        (? = 1 AND p.verified_at IS NOT NULL)
+      )
+      AND (
+        SELECT COUNT(*)
+        FROM competition_email_verifications v
+        WHERE v.participant_id = p.id
+          AND v.created_at >= ?
+      ) < ?
+      AND NOT EXISTS (
+        SELECT 1
+        FROM competition_email_verifications v
+        WHERE v.participant_id = p.id
+          AND v.last_sent_at > ?
+      )
+  `).bind(
+    id,
+    codeHash,
+    now + CODE_LIFETIME_SECONDS,
+    now,
+    now,
+    participantId,
+    verified,
+    verified,
+    now - SEND_WINDOW_SECONDS,
+    MAX_SENDS_PER_WINDOW,
+    now - RESEND_COOLDOWN_SECONDS
+  ).run();
+  return result.meta?.changes === 1;
+}
+__name(createPendingVerification, "createPendingVerification");
+async function activatePendingVerification(env, {
+  id,
+  participantId,
+  pendingAt,
+  now,
+  mode
+}) {
+  if (!["registration", "login"].includes(mode)) {
+    throw new Error("Invalid verification mode.");
+  }
+  const verified = mode === "login" ? 1 : 0;
+  const results = await env.REGISTRATIONS.batch([
+    env.REGISTRATIONS.prepare(`
+      UPDATE competition_email_verifications
+      SET consumed_at = NULL
+      WHERE id = ?
+        AND participant_id = ?
+        AND consumed_at = ?
+        AND expires_at >= ?
+        AND EXISTS (
+          SELECT 1
+          FROM competition_participants p
+          WHERE p.id = ?
+            AND p.status = 'registered'
+            AND (
+              (? = 0 AND p.verified_at IS NULL)
+              OR
+              (? = 1 AND p.verified_at IS NOT NULL)
+            )
+        )
+    `).bind(
+      id,
+      participantId,
+      pendingAt,
+      now,
+      participantId,
+      verified,
+      verified
+    ),
+    env.REGISTRATIONS.prepare(`
+      UPDATE competition_email_verifications
+      SET consumed_at = ?
+      WHERE participant_id = ?
+        AND id != ?
+        AND consumed_at IS NULL
+        AND EXISTS (
+          SELECT 1
+          FROM competition_email_verifications pending
+          WHERE pending.id = ?
+            AND pending.participant_id = ?
+            AND pending.consumed_at IS NULL
+        )
+    `).bind(
+      now,
+      participantId,
+      id,
+      id,
+      participantId
+    )
+  ]);
+  return results.length === 2 && results[0].meta?.changes === 1;
+}
+__name(activatePendingVerification, "activatePendingVerification");
+
+// api/competitions/participant/login/verify.js
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders
+    }
+  });
+}
+__name(json, "json");
+function cleanText(value, maxLength) {
+  return typeof value === "string" && value.length <= maxLength ? value.trim() : "";
+}
+__name(cleanText, "cleanText");
+async function hashSession(token) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token)
+  );
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashSession, "hashSession");
+function constantTimeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
+    return false;
+  }
+  let difference = 0;
+  for (let i = 0; i < a.length; i++) {
+    difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return difference === 0;
+}
+__name(constantTimeEqual, "constantTimeEqual");
+function createSessionToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+__name(createSessionToken, "createSessionToken");
+async function onRequestPost({ request, env }) {
+  if (!env.REGISTRATIONS || !env.VERIFICATION_SECRET) {
+    return json({
+      error: "Sign-in service is temporarily unavailable."
+    }, 503);
+  }
+  if (!isJsonRequest(request)) {
+    return json({
+      error: "Please submit a valid sign-in form."
+    }, 415);
+  }
+  const parsed = await readJsonBody(request);
+  if (parsed.error === "too_large") {
+    return json({ error: "Request body is too large." }, 413);
+  }
+  if (parsed.error || !parsed.body) {
+    return json({ error: "Invalid request data." }, 400);
+  }
+  const body = parsed.body;
+  const slug = cleanText(body.slug, 120);
+  const email = cleanText(body.email, 254).toLowerCase();
+  const code = typeof body.code === "string" ? body.code.trim() : "";
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+    return json({
+      error: "Please enter a valid email address and six-digit sign-in code."
+    }, 400);
+  }
+  try {
+    const participant = await env.REGISTRATIONS.prepare(`
+      SELECT p.id, p.verified_at, p.status
+      FROM competition_participants p
+      INNER JOIN competitions c ON c.id = p.competition_id
+      WHERE c.slug = ?
+        AND p.email = ? COLLATE NOCASE
+      LIMIT 1
+    `).bind(slug, email).first();
+    if (!participant || !participant.verified_at || participant.status !== "registered") {
+      return json({
+        error: "The sign-in details are invalid or expired."
+      }, 400);
+    }
+    const verification = await env.REGISTRATIONS.prepare(`
+      SELECT id, code_hash, expires_at, attempts
+      FROM competition_email_verifications
+      WHERE participant_id = ?
+        AND consumed_at IS NULL
+      ORDER BY last_sent_at DESC, created_at DESC
+      LIMIT 1
+    `).bind(participant.id).first();
+    if (!verification || verification.attempts >= 5) {
+      return json({
+        error: "This sign-in code is unavailable. Please request a new code."
+      }, 400);
+    }
+    const now = Math.floor(Date.now() / 1e3);
+    if (now > verification.expires_at) {
+      return json({
+        error: "This sign-in code has expired. Please request a new code."
+      }, 400);
+    }
+    const submittedHash = await hashVerificationCode(
+      env.VERIFICATION_SECRET,
+      participant.id,
+      code
+    );
+    if (!constantTimeEqual(submittedHash, verification.code_hash)) {
+      await env.REGISTRATIONS.prepare(`
+        UPDATE competition_email_verifications
+        SET attempts = attempts + 1
+        WHERE id = ?
+          AND consumed_at IS NULL
+          AND attempts < 5
+          AND expires_at >= ?
+          AND EXISTS (
+            SELECT 1
+            FROM competition_participants p
+            WHERE p.id = ?
+              AND p.status = 'registered'
+              AND p.verified_at IS NOT NULL
+          )
+      `).bind(verification.id, now, participant.id).run();
+      return json({
+        error: "Incorrect sign-in code. Please check and try again."
+      }, 400);
+    }
+    const token = createSessionToken();
+    const sessionHash = await hashSession(token);
+    const sessionId = crypto.randomUUID();
+    const sessionExpiry = now + 7 * 24 * 60 * 60;
+    const results = await env.REGISTRATIONS.batch([
+      env.REGISTRATIONS.prepare(`
+        INSERT INTO competition_participant_sessions (
+          id, participant_id, session_hash, expires_at
+        )
+        SELECT ?, p.id, ?, ?
+        FROM competition_participants p
+        INNER JOIN competition_email_verifications v
+          ON v.participant_id = p.id
+        WHERE p.id = ?
+          AND p.verified_at IS NOT NULL
+          AND p.status = 'registered'
+          AND v.id = ?
+          AND v.consumed_at IS NULL
+          AND v.attempts < 5
+          AND v.expires_at >= ?
+      `).bind(
+        sessionId,
+        sessionHash,
+        sessionExpiry,
+        participant.id,
+        verification.id,
+        now
+      ),
+      env.REGISTRATIONS.prepare(`
+        UPDATE competition_email_verifications
+        SET consumed_at = ?
+        WHERE id = ?
+          AND consumed_at IS NULL
+          AND attempts < 5
+          AND expires_at >= ?
+          AND EXISTS (
+            SELECT 1
+            FROM competition_participants p
+            WHERE p.id = ?
+              AND p.status = 'registered'
+              AND p.verified_at IS NOT NULL
+          )
+          AND EXISTS (
+            SELECT 1
+            FROM competition_participant_sessions s
+            WHERE s.id = ?
+              AND s.participant_id = ?
+          )
+      `).bind(
+        now,
+        verification.id,
+        now,
+        participant.id,
+        sessionId,
+        participant.id
+      )
+    ]);
+    const allSucceeded = results.length === 2 && results.every((result) => result.meta?.changes === 1);
+    if (!allSucceeded) {
+      await env.REGISTRATIONS.prepare(`
+        DELETE FROM competition_participant_sessions
+        WHERE id = ?
+          AND participant_id = ?
+      `).bind(sessionId, participant.id).run();
+      return json({
+        error: "This sign-in code is no longer valid. Please request a new code."
+      }, 400);
+    }
+    const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+    const cookie = [
+      `celerity_participant_session=${token}`,
+      "Path=/",
+      "HttpOnly",
+      "SameSite=Lax",
+      `Max-Age=${7 * 24 * 60 * 60}`
+    ].join("; ") + secure;
+    return json({
+      ok: true,
+      authenticated: true,
+      message: "You have signed in successfully."
+    }, 200, {
+      "Set-Cookie": cookie
+    });
+  } catch (error) {
+    console.error("Participant sign-in verification failed:", error);
+    return json({
+      error: "Unable to complete sign-in at this time."
+    }, 503);
+  }
+}
+__name(onRequestPost, "onRequestPost");
+
+// _shared/competition-rate-limit.js
+var WINDOW_SECONDS = 3600;
+var MAX_REQUESTS = 5;
+async function hashIp(secret, ip) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(
+      `${secret}:competition-rate-limit:${ip}`
+    )
+  );
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashIp, "hashIp");
+async function enforceCompetitionRateLimit(request, env) {
+  if (!env.REGISTRATIONS || !env.VERIFICATION_SECRET) {
+    throw new Error("Competition rate-limit configuration is missing.");
+  }
+  const ip = request.headers.get("CF-Connecting-IP");
+  if (!ip || ip.length > 100) {
+    throw new Error("Unable to establish the request IP address.");
+  }
+  const now = Math.floor(Date.now() / 1e3);
+  const ipHash = await hashIp(env.VERIFICATION_SECRET, ip);
+  await env.REGISTRATIONS.prepare(`
+    DELETE FROM registration_rate_limits
+    WHERE created_at <= ?
+  `).bind(now - WINDOW_SECONDS).run();
+  const result = await env.REGISTRATIONS.prepare(`
+    INSERT INTO registration_rate_limits (ip_hash, created_at)
+    SELECT ?, ?
+    WHERE (
+      SELECT COUNT(*)
+      FROM registration_rate_limits
+      WHERE ip_hash = ?
+        AND created_at > ?
+    ) < ?
+  `).bind(
+    ipHash,
+    now,
+    ipHash,
+    now - WINDOW_SECONDS,
+    MAX_REQUESTS
+  ).run();
+  return result.meta?.changes === 1;
+}
+__name(enforceCompetitionRateLimit, "enforceCompetitionRateLimit");
+
+// api/competitions/participant/login.js
+function json2(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json2, "json");
+function cleanText2(value, maxLength) {
+  return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+}
+__name(cleanText2, "cleanText");
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[character]);
+}
+__name(escapeHtml, "escapeHtml");
+async function sendLoginEmail(env, email, name, competition, code) {
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${env.RESEND_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      from: env.RESEND_FROM_EMAIL,
+      to: [email],
+      subject: "Your Celerity Networks sign-in code",
+      text: `Hello ${name},
+
+Your sign-in code for ${competition} is: ${code}
+
+This code expires in 10 minutes. If you did not request this code, you can ignore this email.
+
+Celerity Networks`,
+      html: `
+        <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#172b4d">
+          <h2>Sign in to your participant account</h2>
+          <p>Hello ${escapeHtml(name)},</p>
+          <p>Use this code to sign in to your Celerity Networks competition account for <strong>${escapeHtml(competition)}</strong>:</p>
+          <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:18px;background:#f0f6ff;text-align:center;border-radius:8px">
+            ${code}
+          </div>
+          <p>This code expires in <strong>10 minutes</strong>.</p>
+          <p>If you did not request this code, you can ignore this email.</p>
+          <p>Celerity Networks</p>
+        </div>
+      `
+    })
+  });
+  if (!response.ok) {
+    const errorText = await response.text();
+    console.error(
+      "Resend login email failed:",
+      response.status,
+      errorText.slice(0, 500)
+    );
+    throw new Error("Email delivery failed.");
+  }
+}
+__name(sendLoginEmail, "sendLoginEmail");
+async function onRequestPost2({ request, env }) {
+  if (!env.REGISTRATIONS || !env.RESEND_API_KEY || !env.RESEND_FROM_EMAIL || !env.VERIFICATION_SECRET) {
+    return json2({
+      error: "Sign-in service is temporarily unavailable."
+    }, 503);
+  }
+  if (!isJsonRequest(request)) {
+    return json2({
+      error: "Please submit a valid sign-in form."
+    }, 415);
+  }
+  const parsed = await readJsonBody(request);
+  if (parsed.error === "too_large") {
+    return json2({ error: "Request is too large." }, 413);
+  }
+  if (parsed.error || !parsed.body) {
+    return json2({ error: "Invalid request data." }, 400);
+  }
+  const body = parsed.body;
+  const slug = cleanText2(body.slug, 120);
+  const email = cleanText2(body.email, 254).toLowerCase();
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return json2({
+      error: "Please enter a valid competition and email address."
+    }, 400);
+  }
+  const genericResponse = {
+    ok: true,
+    message: "If a verified participant account exists for these details, a sign-in code will be sent to the registered email address."
+  };
+  try {
+    const allowed = await enforceCompetitionRateLimit(request, env);
+    if (!allowed) {
+      return json2(genericResponse);
+    }
+    const participant = await env.REGISTRATIONS.prepare(`
+      SELECT p.id, p.full_name, p.verified_at, p.status, c.title
+      FROM competition_participants p
+      INNER JOIN competitions c ON c.id = p.competition_id
+      WHERE c.slug = ?
+        AND p.email = ? COLLATE NOCASE
+        AND p.status = 'registered'
+      LIMIT 1
+    `).bind(slug, email).first();
+    if (!participant || !participant.verified_at) {
+      return json2(genericResponse);
+    }
+    const pendingAt = Math.floor(Date.now() / 1e3);
+    const code = generateVerificationCode();
+    const codeHash = await hashVerificationCode(
+      env.VERIFICATION_SECRET,
+      participant.id,
+      code
+    );
+    const verificationId = crypto.randomUUID();
+    const created = await createPendingVerification(env, {
+      id: verificationId,
+      participantId: participant.id,
+      codeHash,
+      now: pendingAt,
+      mode: "login"
+    });
+    if (!created) {
+      return json2(genericResponse);
+    }
+    try {
+      await sendLoginEmail(
+        env,
+        email,
+        participant.full_name,
+        participant.title,
+        code
+      );
+    } catch (error) {
+      console.error("Login verification email delivery failed:", error);
+      return json2(genericResponse);
+    }
+    const activated = await activatePendingVerification(env, {
+      id: verificationId,
+      participantId: participant.id,
+      pendingAt,
+      now: Math.floor(Date.now() / 1e3),
+      mode: "login"
+    });
+    if (!activated) {
+      console.error(
+        "Login email was delivered but code activation failed.",
+        { participantId: participant.id, verificationId }
+      );
+      return json2(genericResponse);
+    }
+    return json2(genericResponse);
+  } catch (error) {
+    console.error("Participant login code request failed:", error);
+    return json2({
+      error: "Unable to process your sign-in request at this time."
+    }, 503);
+  }
+}
+__name(onRequestPost2, "onRequestPost");
+
+// api/competitions/participant/logout.js
+function json3(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders
+    }
+  });
+}
+__name(json3, "json");
+async function hashSession2(token) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token)
+  );
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashSession2, "hashSession");
+function getSessionToken(request) {
+  const cookies = (request.headers.get("Cookie") || "").split(";");
+  for (const cookie of cookies) {
+    const separator = cookie.indexOf("=");
+    if (separator === -1) continue;
+    const name = cookie.slice(0, separator).trim();
+    const value = cookie.slice(separator + 1).trim();
+    if (name === "celerity_participant_session") return value;
+  }
+  return null;
+}
+__name(getSessionToken, "getSessionToken");
+async function onRequestPost3({ request, env }) {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  const clearCookie = "celerity_participant_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" + secure;
+  if (!env.REGISTRATIONS) {
+    return json3(
+      { error: "Logout service is temporarily unavailable." },
+      503
+    );
+  }
+  const token = getSessionToken(request);
+  if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    return json3(
+      { ok: true, message: "You have been signed out." },
+      200,
+      { "Set-Cookie": clearCookie }
+    );
+  }
+  try {
+    const sessionHash = await hashSession2(token);
+    const now = Math.floor(Date.now() / 1e3);
+    await env.REGISTRATIONS.prepare(`
+      UPDATE competition_participant_sessions
+      SET revoked_at = ?
+      WHERE session_hash = ?
+        AND revoked_at IS NULL
+    `).bind(now, sessionHash).run();
+    return json3(
+      { ok: true, message: "You have been signed out successfully." },
+      200,
+      { "Set-Cookie": clearCookie }
+    );
+  } catch (error) {
+    console.error("Participant logout failed:", error);
+    return json3({
+      error: "Unable to complete logout. Please try again."
+    }, 503);
+  }
+}
+__name(onRequestPost3, "onRequestPost");
+
+// api/competitions/participant/me.js
+function json4(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json4, "json");
+async function hashSession3(token) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token)
+  );
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashSession3, "hashSession");
+function getSessionToken2(request) {
+  const cookies = (request.headers.get("Cookie") || "").split(";");
+  for (const cookie of cookies) {
+    const separator = cookie.indexOf("=");
+    if (separator === -1) continue;
+    const name = cookie.slice(0, separator).trim();
+    const value = cookie.slice(separator + 1).trim();
+    if (name === "celerity_participant_session") return value;
+  }
+  return null;
+}
+__name(getSessionToken2, "getSessionToken");
+async function onRequestGet({ request, env }) {
+  if (!env.REGISTRATIONS) {
+    return json4({ error: "Participant service is temporarily unavailable." }, 503);
+  }
+  const token = getSessionToken2(request);
+  if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    return json4({
+      authenticated: false,
+      error: "Please sign in to continue."
+    }, 401);
+  }
+  try {
+    const sessionHash = await hashSession3(token);
+    const now = Math.floor(Date.now() / 1e3);
+    const participant = await env.REGISTRATIONS.prepare(`
+      SELECT
+        p.id,
+        p.full_name,
+        p.email,
+        p.phone,
+        p.organization,
+        p.status,
+        p.registered_at,
+        p.verified_at,
+
+        c.id AS competition_id,
+        c.slug AS competition_slug,
+        c.title AS competition_title,
+        c.description AS competition_description,
+        c.instructions AS competition_instructions,
+        c.difficulty AS competition_difficulty,
+        c.status AS competition_status,
+        c.starts_at,
+        c.ends_at,
+        c.dataset_file_name,
+
+        s.expires_at AS session_expires_at,
+
+
+        proj.id AS project_submission_id,
+        proj.repository_url AS project_submission_repository_url,
+        proj.status AS project_submission_status,
+        proj.score AS project_submission_score,
+        proj.feedback AS project_submission_feedback,
+        proj.submitted_at AS project_submission_submitted_at,
+        proj.reviewed_at AS project_submission_reviewed_at,
+        proj.public_display_name AS project_submission_public_display_name,
+        proj.public_bio AS project_submission_public_bio,
+        proj.portfolio_url AS project_submission_portfolio_url,
+        proj.linkedin_url AS project_submission_linkedin_url,
+        proj.public_profile_enabled AS project_submission_public_profile_enabled
+
+      FROM competition_participant_sessions s
+
+      INNER JOIN competition_participants p
+        ON p.id = s.participant_id
+
+      INNER JOIN competitions c
+        ON c.id = p.competition_id
+
+
+      LEFT JOIN competition_project_submissions proj
+        ON proj.competition_id = c.id
+       AND proj.participant_id = p.id
+
+      WHERE s.session_hash = ?
+        AND s.expires_at > ?
+        AND s.revoked_at IS NULL
+        AND p.verified_at IS NOT NULL
+        AND p.status = 'registered'
+
+      LIMIT 1
+    `).bind(sessionHash, now).first();
+    if (!participant) {
+      return json4({
+        authenticated: false,
+        error: "Your session is invalid or has expired. Please sign in again."
+      }, 401);
+    }
+    return json4({
+      authenticated: true,
+      participant: {
+        id: participant.id,
+        full_name: participant.full_name,
+        email: participant.email,
+        phone: participant.phone,
+        organization: participant.organization,
+        status: participant.status,
+        registered_at: participant.registered_at,
+        verified_at: participant.verified_at,
+        session_expires_at: participant.session_expires_at,
+        competition: {
+          id: participant.competition_id,
+          slug: participant.competition_slug,
+          title: participant.competition_title,
+          description: participant.competition_description,
+          instructions: participant.competition_instructions,
+          difficulty: participant.competition_difficulty,
+          status: participant.competition_status,
+          starts_at: participant.starts_at,
+          ends_at: participant.ends_at,
+          dataset_file_name: participant.dataset_file_name
+        },
+        project_submission: participant.project_submission_id ? {
+          id: participant.project_submission_id,
+          repository_url: participant.project_submission_repository_url,
+          status: participant.project_submission_status,
+          score: participant.project_submission_score,
+          feedback: participant.project_submission_feedback,
+          submitted_at: participant.project_submission_submitted_at,
+          reviewed_at: participant.project_submission_reviewed_at,
+          public_display_name: participant.project_submission_public_display_name,
+          public_bio: participant.project_submission_public_bio,
+          portfolio_url: participant.project_submission_portfolio_url,
+          linkedin_url: participant.project_submission_linkedin_url,
+          public_profile_enabled: participant.project_submission_public_profile_enabled
+        } : null
+      }
+    });
+  } catch (error) {
+    console.error("Participant session lookup failed:", error);
+    return json4({
+      error: "Unable to retrieve your participant profile at this time."
+    }, 503);
+  }
+}
+__name(onRequestGet, "onRequestGet");
+
+// api/competitions/participant/profile.js
+function json5(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json5, "json");
+async function readTextWithLimit(request, maxBytes) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+__name(readTextWithLimit, "readTextWithLimit");
+async function hashSession4(token) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token)
+  );
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashSession4, "hashSession");
+function getSessionToken3(request) {
+  const cookies = (request.headers.get("Cookie") || "").split(";");
+  for (const cookie of cookies) {
+    const separator = cookie.indexOf("=");
+    if (separator === -1) continue;
+    const name = cookie.slice(0, separator).trim();
+    const value = cookie.slice(separator + 1).trim();
+    if (name === "celerity_participant_session") return value;
+  }
+  return null;
+}
+__name(getSessionToken3, "getSessionToken");
+function isSameOrigin(request) {
+  const origin = request.headers.get("Origin");
+  if (!origin) return false;
+  try {
+    return new URL(origin).origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
+}
+__name(isSameOrigin, "isSameOrigin");
+function parseHttpsUrl(value, linkedinOnly = false) {
+  if (typeof value !== "string" || value.length > 500) {
+    return null;
+  }
+  if (!value.trim()) return "";
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "https:" || url.username || url.password || url.port || url.hash || !url.hostname.includes(".") || url.hostname === "localhost") {
+      return null;
+    }
+    if (linkedinOnly && url.hostname !== "linkedin.com" && !url.hostname.endsWith(".linkedin.com")) {
+      return null;
+    }
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+__name(parseHttpsUrl, "parseHttpsUrl");
+function cleanText3(value, maxLength) {
+  if (typeof value !== "string") return null;
+  const cleaned = value.trim();
+  if (cleaned.length > maxLength) return null;
+  return cleaned;
+}
+__name(cleanText3, "cleanText");
+async function getAuthenticatedSubmission(db, sessionHash, now) {
+  return db.prepare(`
+    SELECT
+      p.id AS participant_id,
+      p.competition_id,
+      proj.id AS submission_id
+
+    FROM competition_participant_sessions s
+
+    INNER JOIN competition_participants p
+      ON p.id = s.participant_id
+
+    INNER JOIN competition_project_submissions proj
+      ON proj.participant_id = p.id
+     AND proj.competition_id = p.competition_id
+
+    WHERE s.session_hash = ?
+      AND s.expires_at > ?
+      AND s.revoked_at IS NULL
+      AND p.verified_at IS NOT NULL
+      AND p.status = 'registered'
+
+    LIMIT 1
+  `).bind(sessionHash, now).first();
+}
+__name(getAuthenticatedSubmission, "getAuthenticatedSubmission");
+async function onRequestPost4({ request, env }) {
+  if (!env.REGISTRATIONS) {
+    return json5({
+      error: "The participant profile service is temporarily unavailable."
+    }, 503);
+  }
+  if (!isSameOrigin(request)) {
+    return json5({ error: "Request origin could not be verified." }, 403);
+  }
+  const fetchSite = request.headers.get("Sec-Fetch-Site");
+  if (fetchSite && fetchSite !== "same-origin") {
+    return json5({ error: "Cross-site requests are not permitted." }, 403);
+  }
+  const contentType3 = request.headers.get("Content-Type") || "";
+  if (!/^application\/json(?:\s*;|$)/i.test(contentType3)) {
+    return json5({ error: "Please submit valid profile data." }, 415);
+  }
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    if (!/^\d+$/.test(contentLengthHeader)) {
+      return json5({ error: "Invalid Content-Length header." }, 400);
+    }
+    const contentLength = Number(contentLengthHeader);
+    if (!Number.isSafeInteger(contentLength) || contentLength > 4096) {
+      return json5({ error: "The profile request is too large." }, 413);
+    }
+  }
+  const token = getSessionToken3(request);
+  if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    return json5({
+      authenticated: false,
+      error: "Please sign in to update your profile."
+    }, 401);
+  }
+  let rawBody;
+  try {
+    rawBody = await readTextWithLimit(request, 4096);
+  } catch {
+    return json5({ error: "Invalid profile data." }, 400);
+  }
+  if (rawBody === null) {
+    return json5({ error: "The profile request is too large." }, 413);
+  }
+  let body;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return json5({ error: "Invalid profile data." }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json5({ error: "Invalid profile data." }, 400);
+  }
+  const allowedFields = /* @__PURE__ */ new Set([
+    "public_display_name",
+    "public_bio",
+    "portfolio_url",
+    "linkedin_url",
+    "public_profile_enabled"
+  ]);
+  if (Object.keys(body).some((key) => !allowedFields.has(key))) {
+    return json5({ error: "Unexpected profile fields were supplied." }, 400);
+  }
+  const displayName = cleanText3(body.public_display_name, 80);
+  const bio = cleanText3(body.public_bio, 500);
+  const portfolioUrl = parseHttpsUrl(body.portfolio_url);
+  const linkedinUrl = parseHttpsUrl(body.linkedin_url, true);
+  if (displayName === null || bio === null || portfolioUrl === null || linkedinUrl === null || typeof body.public_profile_enabled !== "boolean") {
+    return json5({
+      error: "Check your profile details and enter valid values."
+    }, 400);
+  }
+  if (body.public_profile_enabled && !displayName) {
+    return json5({
+      error: "Enter a public display name before enabling your public profile."
+    }, 400);
+  }
+  try {
+    const db = env.REGISTRATIONS;
+    const sessionHash = await hashSession4(token);
+    const now = Math.floor(Date.now() / 1e3);
+    const participant = await getAuthenticatedSubmission(
+      db,
+      sessionHash,
+      now
+    );
+    if (!participant) {
+      return json5({
+        authenticated: false,
+        error: "Your session is invalid or you have not submitted a project."
+      }, 401);
+    }
+    const enabled = body.public_profile_enabled ? 1 : 0;
+    const result = await db.prepare(`
+      UPDATE competition_project_submissions
+
+      SET
+        public_display_name = ?,
+        public_bio = ?,
+        portfolio_url = ?,
+        linkedin_url = ?,
+        public_profile_enabled = ?
+
+      WHERE id = ?
+        AND participant_id = ?
+        AND EXISTS (
+          SELECT 1
+          FROM competition_participant_sessions s
+
+          INNER JOIN competition_participants p
+            ON p.id = s.participant_id
+
+          WHERE s.session_hash = ?
+            AND s.participant_id = ?
+            AND s.expires_at > ?
+            AND s.revoked_at IS NULL
+            AND p.verified_at IS NOT NULL
+            AND p.status = 'registered'
+        )
+    `).bind(
+      displayName,
+      bio,
+      portfolioUrl,
+      linkedinUrl,
+      enabled,
+      participant.submission_id,
+      participant.participant_id,
+      sessionHash,
+      participant.participant_id,
+      Math.floor(Date.now() / 1e3)
+    ).run();
+    if (result.meta?.changes !== 1) {
+      return json5({
+        error: "Your session expired or your profile could not be updated. Please sign in again."
+      }, 401);
+    }
+    return json5({
+      ok: true,
+      message: enabled ? "Your public profile has been saved." : "Your public profile has been saved and public listing is disabled.",
+      project_submission: {
+        public_display_name: displayName,
+        public_bio: bio,
+        portfolio_url: portfolioUrl,
+        linkedin_url: linkedinUrl,
+        public_profile_enabled: enabled
+      }
+    });
+  } catch (error) {
+    console.error("Participant public profile update failed:", error);
+    return json5({
+      error: "Unable to update your public profile at this time."
+    }, 503);
+  }
+}
+__name(onRequestPost4, "onRequestPost");
+
+// api/competitions/participant/submit.js
+function json6(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json6, "json");
+async function readTextWithLimit2(request, maxBytes) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+__name(readTextWithLimit2, "readTextWithLimit");
+async function hashSession5(token) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token)
+  );
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashSession5, "hashSession");
+function getSessionToken4(request) {
+  const cookies = (request.headers.get("Cookie") || "").split(";");
+  for (const cookie of cookies) {
+    const separator = cookie.indexOf("=");
+    if (separator === -1) continue;
+    const name = cookie.slice(0, separator).trim();
+    const value = cookie.slice(separator + 1).trim();
+    if (name === "celerity_participant_session") return value;
+  }
+  return null;
+}
+__name(getSessionToken4, "getSessionToken");
+function isSameOrigin2(request) {
+  const origin = request.headers.get("Origin");
+  if (!origin) return false;
+  try {
+    return new URL(origin).origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
+}
+__name(isSameOrigin2, "isSameOrigin");
+function parseGitHubRepository(value) {
+  if (typeof value !== "string" || value.length > 300) {
+    return null;
+  }
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "https:" || url.hostname !== "github.com" || url.port || url.username || url.password || url.search || url.hash) {
+      return null;
+    }
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length !== 2 || parts.some((part) => part.includes("%"))) {
+      return null;
+    }
+    const owner = parts[0];
+    let repository = parts[1];
+    if (/\.git$/i.test(repository)) {
+      repository = repository.replace(/\.git$/i, "");
+    }
+    const validOwner = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner);
+    const validRepository = /^[A-Za-z0-9._-]{1,100}$/.test(repository) && repository !== "." && repository !== "..";
+    if (!validOwner || !validRepository) {
+      return null;
+    }
+    return {
+      owner,
+      repository,
+      url: `https://github.com/${owner}/${repository}`
+    };
+  } catch {
+    return null;
+  }
+}
+__name(parseGitHubRepository, "parseGitHubRepository");
+async function getAuthenticatedParticipant(db, sessionHash, now) {
+  return db.prepare(`
+    SELECT
+      p.id,
+      p.full_name,
+      p.email,
+      p.status AS participant_status,
+      p.verified_at,
+
+      c.id AS competition_id,
+      c.title AS competition_title,
+      c.status AS competition_status,
+      c.starts_at,
+      c.ends_at
+
+    FROM competition_participant_sessions s
+
+    INNER JOIN competition_participants p
+      ON p.id = s.participant_id
+
+    INNER JOIN competitions c
+      ON c.id = p.competition_id
+
+    WHERE s.session_hash = ?
+      AND s.expires_at > ?
+      AND s.revoked_at IS NULL
+      AND p.verified_at IS NOT NULL
+      AND p.status = 'registered'
+
+    LIMIT 1
+  `).bind(sessionHash, now).first();
+}
+__name(getAuthenticatedParticipant, "getAuthenticatedParticipant");
+function checkCompetitionWindow(competition, now) {
+  if (!competition || ["draft", "completed", "archived"].includes(competition.competition_status)) {
+    return {
+      error: "This competition is not accepting submissions.",
+      status: 409
+    };
+  }
+  if (now < competition.starts_at) {
+    return {
+      error: "Project submissions have not opened yet.",
+      status: 409
+    };
+  }
+  if (now > competition.ends_at) {
+    return {
+      error: "The submission deadline has passed.",
+      status: 409
+    };
+  }
+  return null;
+}
+__name(checkCompetitionWindow, "checkCompetitionWindow");
+async function onRequestPost5({ request, env }) {
+  if (!env.REGISTRATIONS) {
+    return json6({
+      error: "The submission service is temporarily unavailable."
+    }, 503);
+  }
+  if (!isSameOrigin2(request)) {
+    return json6({ error: "Request origin could not be verified." }, 403);
+  }
+  const fetchSite = request.headers.get("Sec-Fetch-Site");
+  if (fetchSite && fetchSite !== "same-origin") {
+    return json6({ error: "Cross-site requests are not permitted." }, 403);
+  }
+  const contentType3 = request.headers.get("Content-Type") || "";
+  if (!/^application\/json(?:\s*;|$)/i.test(contentType3)) {
+    return json6({ error: "Please submit a valid project submission." }, 415);
+  }
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    if (!/^\d+$/.test(contentLengthHeader)) {
+      return json6({ error: "Invalid Content-Length header." }, 400);
+    }
+    const contentLength = Number(contentLengthHeader);
+    if (!Number.isSafeInteger(contentLength)) {
+      return json6({ error: "Invalid Content-Length header." }, 400);
+    }
+    if (contentLength > 4096) {
+      return json6({ error: "The submission request is too large." }, 413);
+    }
+  }
+  const token = getSessionToken4(request);
+  if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    return json6({
+      authenticated: false,
+      error: "Please sign in to submit your project."
+    }, 401);
+  }
+  let rawBody;
+  try {
+    rawBody = await readTextWithLimit2(request, 4096);
+  } catch {
+    return json6({ error: "Invalid submission data." }, 400);
+  }
+  if (rawBody === null) {
+    return json6({ error: "The submission request is too large." }, 413);
+  }
+  let body;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return json6({ error: "Invalid submission data." }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json6({ error: "Invalid submission data." }, 400);
+  }
+  const repository = parseGitHubRepository(body.repository_url);
+  if (!repository) {
+    return json6({
+      error: "Enter a valid public GitHub repository URL."
+    }, 400);
+  }
+  if (body.ownership_confirmed !== true || body.public_repository_confirmed !== true) {
+    return json6({
+      error: "You must accept both project submission declarations."
+    }, 400);
+  }
+  const DECLARATION_VERSION = "github-project-v1-2026-11-04";
+  try {
+    const db = env.REGISTRATIONS;
+    const sessionHash = await hashSession5(token);
+    const now = Math.floor(Date.now() / 1e3);
+    const participant = await getAuthenticatedParticipant(
+      db,
+      sessionHash,
+      now
+    );
+    if (!participant) {
+      return json6({
+        authenticated: false,
+        error: "Your session is invalid or has expired. Please sign in again."
+      }, 401);
+    }
+    const windowError = checkCompetitionWindow(participant, now);
+    if (windowError) {
+      return json6({ error: windowError.error }, windowError.status);
+    }
+    const existing = await db.prepare(`
+      SELECT id
+      FROM competition_project_submissions
+      WHERE competition_id = ?
+        AND participant_id = ?
+      LIMIT 1
+    `).bind(
+      participant.competition_id,
+      participant.id
+    ).first();
+    if (existing) {
+      return json6({
+        error: "You have already submitted a project for this competition."
+      }, 409);
+    }
+    const submittedUrl = repository.url;
+    const submittedOwner = repository.owner;
+    const submittedRepository = repository.repository;
+    const current = await getAuthenticatedParticipant(
+      db,
+      sessionHash,
+      Math.floor(Date.now() / 1e3)
+    );
+    if (!current || current.id !== participant.id) {
+      return json6({
+        authenticated: false,
+        error: "Your session is no longer valid. Please sign in again."
+      }, 401);
+    }
+    const finalNow = Math.floor(Date.now() / 1e3);
+    const finalWindowError = checkCompetitionWindow(current, finalNow);
+    if (finalWindowError) {
+      return json6({
+        error: finalWindowError.error
+      }, finalWindowError.status);
+    }
+    const submissionId = crypto.randomUUID();
+    const result = await db.prepare(`
+      INSERT INTO competition_project_submissions (
+        id,
+        competition_id,
+        participant_id,
+        participant_name,
+        participant_email,
+        repository_url,
+        repository_owner,
+        repository_name,
+        status,
+        submitted_at,
+        ownership_confirmed,
+        public_repository_confirmed,
+        declaration_version,
+        declarations_accepted_at
+      )
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1
+        FROM competitions
+        WHERE id = ?
+          AND status IN ('upcoming', 'active')
+      )
+      ON CONFLICT (competition_id, participant_id) DO NOTHING
+    `).bind(
+      submissionId,
+      current.competition_id,
+      current.id,
+      current.full_name,
+      current.email,
+      submittedUrl,
+      submittedOwner,
+      submittedRepository,
+      finalNow,
+      1,
+      1,
+      DECLARATION_VERSION,
+      finalNow,
+      current.competition_id
+    ).run();
+    if (result.meta?.changes !== 1) {
+      return json6({
+        error: "The competition may have closed or a project submission already exists for your account."
+      }, 409);
+    }
+    return json6({
+      ok: true,
+      message: "Your GitHub project has been submitted successfully.",
+      project_submission: {
+        id: submissionId,
+        repository_url: submittedUrl,
+        status: "submitted",
+        submitted_at: finalNow
+      }
+    }, 201);
+  } catch (error) {
+    console.error("Competition project submission failed:", error);
+    return json6({
+      error: "Unable to process your project submission at this time."
+    }, 503);
+  }
+}
+__name(onRequestPost5, "onRequestPost");
+
+// api/competitions/verification/resend.js
+function json7(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json7, "json");
+function cleanText4(value, maxLength) {
+  return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+}
+__name(cleanText4, "cleanText");
+function escapeHtml2(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[character]);
+}
+__name(escapeHtml2, "escapeHtml");
+async function sendVerificationEmail(env, email, name, competition, code) {
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${env.RESEND_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      from: env.RESEND_FROM_EMAIL,
+      to: [email],
+      subject: `Your new verification code for ${competition}`,
+      text: `Hello ${name},
+
+Your new verification code for ${competition} is: ${code}
+
+This code expires in 10 minutes.
+
+Celerity Networks`,
+      html: `
+        <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#172b4d">
+          <h2>Your new verification code</h2>
+          <p>Hello ${escapeHtml2(name)},</p>
+          <p>Use this code to verify your competition registration:</p>
+          <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:18px;background:#f0f6ff;text-align:center;border-radius:8px">
+            ${code}
+          </div>
+          <p>This code expires in <strong>10 minutes</strong>.</p>
+          <p>Celerity Networks</p>
+        </div>
+      `
+    })
+  });
+  if (!response.ok) {
+    const errorText = await response.text();
+    console.error(
+      "Resend delivery failed:",
+      response.status,
+      errorText.slice(0, 500)
+    );
+    throw new Error("Email delivery failed.");
+  }
+}
+__name(sendVerificationEmail, "sendVerificationEmail");
+async function onRequestPost6({ request, env }) {
+  if (!env.REGISTRATIONS || !env.RESEND_API_KEY || !env.RESEND_FROM_EMAIL || !env.VERIFICATION_SECRET) {
+    return json7({
+      error: "Verification service is temporarily unavailable."
+    }, 503);
+  }
+  if (!isJsonRequest(request)) {
+    return json7({
+      error: "Please submit a valid request."
+    }, 415);
+  }
+  const parsed = await readJsonBody(request);
+  if (parsed.error === "too_large") {
+    return json7({ error: "Request is too large." }, 413);
+  }
+  if (parsed.error || !parsed.body) {
+    return json7({ error: "Invalid request data." }, 400);
+  }
+  const body = parsed.body;
+  const slug = cleanText4(body.slug, 120);
+  const email = cleanText4(body.email, 254).toLowerCase();
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return json7({
+      error: "Please enter valid registration details."
+    }, 400);
+  }
+  const genericResponse = {
+    ok: true,
+    message: "If an eligible unverified registration exists, a new code will be sent when the resend limit allows."
+  };
+  try {
+    const allowed = await enforceCompetitionRateLimit(request, env);
+    if (!allowed) {
+      return json7(genericResponse);
+    }
+    const participant = await env.REGISTRATIONS.prepare(`
+      SELECT p.id, p.full_name, p.verified_at, c.title
+      FROM competition_participants p
+      INNER JOIN competitions c ON c.id = p.competition_id
+      WHERE c.slug = ?
+        AND p.email = ? COLLATE NOCASE
+        AND p.status = 'registered'
+      LIMIT 1
+    `).bind(slug, email).first();
+    if (!participant || participant.verified_at) {
+      return json7(genericResponse);
+    }
+    const pendingAt = Math.floor(Date.now() / 1e3);
+    const code = generateVerificationCode();
+    const codeHash = await hashVerificationCode(
+      env.VERIFICATION_SECRET,
+      participant.id,
+      code
+    );
+    const verificationId = crypto.randomUUID();
+    const created = await createPendingVerification(env, {
+      id: verificationId,
+      participantId: participant.id,
+      codeHash,
+      now: pendingAt,
+      mode: "registration"
+    });
+    if (!created) {
+      return json7(genericResponse);
+    }
+    try {
+      await sendVerificationEmail(
+        env,
+        email,
+        participant.full_name,
+        participant.title,
+        code
+      );
+    } catch (error) {
+      console.error("Verification email delivery failed:", error);
+      return json7(genericResponse);
+    }
+    const activated = await activatePendingVerification(env, {
+      id: verificationId,
+      participantId: participant.id,
+      pendingAt,
+      now: Math.floor(Date.now() / 1e3),
+      mode: "registration"
+    });
+    if (!activated) {
+      console.error(
+        "Resent verification email was delivered but code activation failed.",
+        { participantId: participant.id, verificationId }
+      );
+      return json7(genericResponse);
+    }
+    return json7(genericResponse);
+  } catch (error) {
+    console.error("Verification code resend failed:", error);
+    return json7({
+      error: "Unable to process your request at this time."
+    }, 503);
+  }
+}
+__name(onRequestPost6, "onRequestPost");
+
+// api/competitions/verification/verify.js
+function json8(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders
+    }
+  });
+}
+__name(json8, "json");
+function cleanText5(value, maxLength) {
+  return typeof value === "string" && value.length <= maxLength ? value.trim() : "";
+}
+__name(cleanText5, "cleanText");
+async function hashSession6(token) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token)
+  );
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashSession6, "hashSession");
+function constantTimeEqual2(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
+    return false;
+  }
+  let difference = 0;
+  for (let i = 0; i < a.length; i++) {
+    difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return difference === 0;
+}
+__name(constantTimeEqual2, "constantTimeEqual");
+function createSessionToken2() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+__name(createSessionToken2, "createSessionToken");
+async function onRequestPost7({ request, env }) {
+  if (!env.REGISTRATIONS || !env.VERIFICATION_SECRET) {
+    return json8({
+      error: "Verification service is temporarily unavailable."
+    }, 503);
+  }
+  if (!isJsonRequest(request)) {
+    return json8({
+      error: "Please submit a valid verification form."
+    }, 415);
+  }
+  const parsed = await readJsonBody(request);
+  if (parsed.error === "too_large") {
+    return json8({ error: "Request body is too large." }, 413);
+  }
+  if (parsed.error || !parsed.body) {
+    return json8({ error: "Invalid request data." }, 400);
+  }
+  const body = parsed.body;
+  const slug = cleanText5(body.slug, 120);
+  const email = cleanText5(body.email, 254).toLowerCase();
+  const code = typeof body.code === "string" ? body.code.trim() : "";
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+    return json8({
+      error: "Please enter a valid email address and six-digit code."
+    }, 400);
+  }
+  try {
+    const participant = await env.REGISTRATIONS.prepare(`
+      SELECT p.id, p.verified_at
+      FROM competition_participants p
+      INNER JOIN competitions c ON c.id = p.competition_id
+      WHERE c.slug = ?
+        AND p.email = ? COLLATE NOCASE
+        AND p.status = 'registered'
+      LIMIT 1
+    `).bind(slug, email).first();
+    if (!participant) {
+      return json8({
+        error: "The verification details are invalid or expired."
+      }, 400);
+    }
+    if (participant.verified_at) {
+      return json8({
+        error: "This email has already been verified. Please sign in."
+      }, 409);
+    }
+    const verification = await env.REGISTRATIONS.prepare(`
+      SELECT id, code_hash, expires_at, attempts
+      FROM competition_email_verifications
+      WHERE participant_id = ?
+        AND consumed_at IS NULL
+      ORDER BY last_sent_at DESC, created_at DESC
+      LIMIT 1
+    `).bind(participant.id).first();
+    if (!verification || verification.attempts >= 5) {
+      return json8({
+        error: "This verification code is unavailable. Please request a new code."
+      }, 400);
+    }
+    const now = Math.floor(Date.now() / 1e3);
+    if (now > verification.expires_at) {
+      return json8({
+        error: "This verification code has expired. Please request a new code."
+      }, 400);
+    }
+    const submittedHash = await hashVerificationCode(
+      env.VERIFICATION_SECRET,
+      participant.id,
+      code
+    );
+    if (!constantTimeEqual2(submittedHash, verification.code_hash)) {
+      await env.REGISTRATIONS.prepare(`
+        UPDATE competition_email_verifications
+        SET attempts = attempts + 1
+        WHERE id = ?
+          AND consumed_at IS NULL
+          AND attempts < 5
+          AND expires_at >= ?
+          AND EXISTS (
+            SELECT 1
+            FROM competition_participants p
+            WHERE p.id = ?
+              AND p.status = 'registered'
+              AND p.verified_at IS NULL
+          )
+      `).bind(verification.id, now, participant.id).run();
+      return json8({
+        error: "Incorrect verification code. Please check and try again."
+      }, 400);
+    }
+    const token = createSessionToken2();
+    const sessionHash = await hashSession6(token);
+    const sessionId = crypto.randomUUID();
+    const sessionExpiry = now + 7 * 24 * 60 * 60;
+    const results = await env.REGISTRATIONS.batch([
+      env.REGISTRATIONS.prepare(`
+        INSERT INTO competition_participant_sessions (
+          id, participant_id, session_hash, expires_at
+        )
+        SELECT ?, p.id, ?, ?
+        FROM competition_participants p
+        INNER JOIN competition_email_verifications v
+          ON v.participant_id = p.id
+        WHERE p.id = ?
+          AND p.status = 'registered'
+          AND p.verified_at IS NULL
+          AND v.id = ?
+          AND v.consumed_at IS NULL
+          AND v.attempts < 5
+          AND v.expires_at >= ?
+      `).bind(
+        sessionId,
+        sessionHash,
+        sessionExpiry,
+        participant.id,
+        verification.id,
+        now
+      ),
+      env.REGISTRATIONS.prepare(`
+        UPDATE competition_email_verifications
+        SET consumed_at = ?
+        WHERE id = ?
+          AND consumed_at IS NULL
+          AND attempts < 5
+          AND expires_at >= ?
+          AND EXISTS (
+            SELECT 1
+            FROM competition_participants p
+            WHERE p.id = ?
+              AND p.status = 'registered'
+              AND p.verified_at IS NULL
+          )
+          AND EXISTS (
+            SELECT 1
+            FROM competition_participant_sessions s
+            WHERE s.id = ?
+              AND s.participant_id = ?
+          )
+      `).bind(
+        now,
+        verification.id,
+        now,
+        participant.id,
+        sessionId,
+        participant.id
+      ),
+      env.REGISTRATIONS.prepare(`
+        UPDATE competition_participants
+        SET verified_at = ?
+        WHERE id = ?
+          AND status = 'registered'
+          AND verified_at IS NULL
+          AND EXISTS (
+            SELECT 1
+            FROM competition_email_verifications
+            WHERE id = ?
+              AND consumed_at = ?
+          )
+          AND EXISTS (
+            SELECT 1
+            FROM competition_participant_sessions
+            WHERE id = ?
+              AND participant_id = ?
+          )
+      `).bind(
+        now,
+        participant.id,
+        verification.id,
+        now,
+        sessionId,
+        participant.id
+      )
+    ]);
+    const allSucceeded = results.length === 3 && results.every((result) => result.meta?.changes === 1);
+    if (!allSucceeded) {
+      await env.REGISTRATIONS.prepare(`
+        DELETE FROM competition_participant_sessions
+        WHERE id = ?
+          AND participant_id = ?
+      `).bind(sessionId, participant.id).run();
+      return json8({
+        error: "This verification code is no longer valid. Please request a new code."
+      }, 400);
+    }
+    const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+    const cookie = [
+      `celerity_participant_session=${token}`,
+      "Path=/",
+      "HttpOnly",
+      "SameSite=Lax",
+      `Max-Age=${7 * 24 * 60 * 60}`
+    ].join("; ") + secure;
+    return json8({
+      ok: true,
+      verified: true,
+      message: "Your email has been verified successfully."
+    }, 200, {
+      "Set-Cookie": cookie
+    });
+  } catch (error) {
+    console.error("Competition email verification failed:", error);
+    return json8({
+      error: "Unable to verify your email at this time."
+    }, 503);
+  }
+}
+__name(onRequestPost7, "onRequestPost");
+
+// api/competitions/[slug]/dataset.js
+function json9(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer"
+    }
+  });
+}
+__name(json9, "json");
+function getSessionToken5(request) {
+  const cookies = (request.headers.get("Cookie") || "").split(";");
+  for (const cookie of cookies) {
+    const separator = cookie.indexOf("=");
+    if (separator === -1) continue;
+    const name = cookie.slice(0, separator).trim();
+    const value = cookie.slice(separator + 1).trim();
+    if (name === "celerity_participant_session") return value;
+  }
+  return null;
+}
+__name(getSessionToken5, "getSessionToken");
+async function hashSession7(token) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token)
+  );
+  return Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashSession7, "hashSession");
+function safeFilename(value) {
+  const filename = String(value || "competition-dataset").replace(/[\\/\r\n\0]/g, "_").replace(/[^a-zA-Z0-9._ -]/g, "_").replace(/\s+/g, " ").trim().slice(0, 150);
+  return filename || "competition-dataset";
+}
+__name(safeFilename, "safeFilename");
+function contentType(format) {
+  switch (String(format || "").toLowerCase()) {
+    case "csv":
+      return "text/csv; charset=utf-8";
+    case "xlsx":
+      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    case "xls":
+      return "application/vnd.ms-excel";
+    case "zip":
+      return "application/zip";
+    case "json":
+      return "application/json; charset=utf-8";
+    case "parquet":
+      return "application/octet-stream";
+    default:
+      return "application/octet-stream";
+  }
+}
+__name(contentType, "contentType");
+async function onRequestGet2({ request, env, params }) {
+  if (!env.REGISTRATIONS || !env.DATASETS_BUCKET) {
+    return json9({ error: "Competition dataset service is temporarily unavailable." }, 503);
+  }
+  const slug = typeof params?.slug === "string" ? params.slug.trim() : "";
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+    return json9({ error: "Invalid competition." }, 400);
+  }
+  const token = getSessionToken5(request);
+  if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    return json9({ authenticated: false, error: "Please sign in to download this competition dataset." }, 401);
+  }
+  try {
+    const sessionHash = await hashSession7(token);
+    const now = Math.floor(Date.now() / 1e3);
+    const participant = await env.REGISTRATIONS.prepare(`
+      SELECT
+        c.id AS competition_id,
+        c.dataset_file_key,
+        c.dataset_file_name,
+        c.dataset_file_format
+      FROM competition_participant_sessions s
+      INNER JOIN competition_participants p
+        ON p.id = s.participant_id
+      INNER JOIN competitions c
+        ON c.id = p.competition_id
+      WHERE s.session_hash = ?
+        AND s.expires_at > ?
+        AND s.revoked_at IS NULL
+        AND p.verified_at IS NOT NULL
+        AND p.status = 'registered'
+        AND c.slug = ?
+      LIMIT 1
+    `).bind(sessionHash, now, slug).first();
+    if (!participant) {
+      return json9({
+        authenticated: false,
+        error: "A verified registration for this specific competition is required."
+      }, 403);
+    }
+    const expectedPrefix = `competitions/${participant.competition_id}/`;
+    if (!participant.dataset_file_key || !participant.dataset_file_name || !participant.dataset_file_key.startsWith(expectedPrefix) || participant.dataset_file_key.includes("..")) {
+      return json9({ error: "The competition dataset is unavailable." }, 404);
+    }
+    const object = await env.DATASETS_BUCKET.get(participant.dataset_file_key);
+    if (!object?.body) {
+      return json9({ error: "The competition dataset is currently unavailable." }, 404);
+    }
+    const headers = new Headers({
+      "Content-Type": contentType(participant.dataset_file_format),
+      "Content-Disposition": `attachment; filename="${safeFilename(participant.dataset_file_name)}"`,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer"
+    });
+    if (Number.isFinite(object.size) && object.size >= 0) {
+      headers.set("Content-Length", String(object.size));
+    }
+    if (typeof object.writeHttpMetadata === "function") {
+      object.writeHttpMetadata(headers);
+      headers.set("Content-Type", contentType(participant.dataset_file_format));
+      headers.set("Content-Disposition", `attachment; filename="${safeFilename(participant.dataset_file_name)}"`);
+      headers.set("Cache-Control", "private, no-store");
+      headers.set("X-Content-Type-Options", "nosniff");
+      headers.set("Referrer-Policy", "no-referrer");
+      if (Number.isFinite(object.size) && object.size >= 0) {
+        headers.set("Content-Length", String(object.size));
+      }
+    }
+    if (object.httpEtag) headers.set("ETag", object.httpEtag);
+    return new Response(object.body, { status: 200, headers });
+  } catch (error) {
+    console.error("Competition dataset download failed:", error);
+    return json9({ error: "Unable to download this competition dataset at this time." }, 503);
+  }
+}
+__name(onRequestGet2, "onRequestGet");
+
+// api/competitions/[slug]/leaderboard.js
+function json10(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json10, "json");
+function safeUrl(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+__name(safeUrl, "safeUrl");
+async function onRequestGet3({ params, env }) {
+  if (!env.REGISTRATIONS) {
+    return json10({ error: "Leaderboard service is temporarily unavailable." }, 503);
+  }
+  const slug = String(params.slug || "").trim();
+  if (!slug || slug.length > 120) {
+    return json10({ error: "Invalid competition." }, 400);
+  }
+  try {
+    const competition = await env.REGISTRATIONS.prepare(`
+      SELECT id, title, slug, status, ends_at
+      FROM competitions
+      WHERE slug = ?
+        AND status IN ('upcoming', 'active', 'completed')
+      LIMIT 1
+    `).bind(slug).first();
+    if (!competition) {
+      return json10({ error: "Competition not found." }, 404);
+    }
+    const [rankingResult, winner] = await Promise.all([
+      env.REGISTRATIONS.prepare(`
+        SELECT
+          id,
+          COALESCE(NULLIF(public_display_name, ''), 'Participant') AS name,
+          score,
+          submitted_at,
+          portfolio_url,
+          linkedin_url
+        FROM competition_project_submissions
+        WHERE competition_id = ?
+          AND score IS NOT NULL
+          AND status IN ('shortlisted', 'winner')
+          AND public_profile_enabled = 1
+        ORDER BY score DESC, submitted_at ASC
+        LIMIT 10
+      `).bind(competition.id).all(),
+      env.REGISTRATIONS.prepare(`
+        SELECT
+          id,
+          COALESCE(NULLIF(public_display_name, ''), 'Participant') AS name,
+          public_bio,
+          score,
+          portfolio_url,
+          linkedin_url
+        FROM competition_project_submissions
+        WHERE competition_id = ?
+          AND status = 'winner'
+          AND score IS NOT NULL
+          AND public_profile_enabled = 1
+        ORDER BY score DESC, submitted_at ASC
+        LIMIT 1
+      `).bind(competition.id).first()
+    ]);
+    const leaderboard = (rankingResult.results || []).map((item, index) => ({
+      rank: index + 1,
+      name: item.name,
+      score: item.score,
+      portfolio_url: safeUrl(item.portfolio_url),
+      linkedin_url: safeUrl(item.linkedin_url)
+    }));
+    const featuredWinner = winner ? {
+      name: winner.name,
+      bio: winner.public_bio || "",
+      score: winner.score,
+      portfolio_url: safeUrl(winner.portfolio_url),
+      linkedin_url: safeUrl(winner.linkedin_url)
+    } : null;
+    return json10({
+      ok: true,
+      competition,
+      leaderboard,
+      winner: featuredWinner
+    });
+  } catch (error) {
+    console.error("Leaderboard request failed:", error);
+    return json10({ error: "Unable to load the leaderboard." }, 503);
+  }
+}
+__name(onRequestGet3, "onRequestGet");
+
+// api/competitions/[slug]/thumbnail.js
+async function onRequestGet4({ params, env }) {
+  if (!env.REGISTRATIONS || !env.DATASETS_BUCKET) {
+    return new Response("Not found", { status: 404 });
+  }
+  const slug = String(params.slug || "").slice(0, 140);
+  const competition = await env.REGISTRATIONS.prepare(`
+    SELECT thumbnail_key FROM competitions
+    WHERE slug = ? AND status IN ('upcoming', 'active', 'completed') LIMIT 1
+  `).bind(slug).first();
+  if (!competition?.thumbnail_key) return new Response("Not found", { status: 404 });
+  const object = await env.DATASETS_BUCKET.get(competition.thumbnail_key);
+  if (!object) return new Response("Not found", { status: 404 });
+  const contentType3 = object.httpMetadata?.contentType;
+  if (!["image/png", "image/jpeg", "image/webp"].includes(contentType3)) {
+    return new Response("Not found", { status: 404 });
+  }
+  return new Response(object.body, {
+    headers: {
+      "Content-Type": contentType3,
+      "Cache-Control": "public, max-age=3600",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox"
+    }
+  });
+}
+__name(onRequestGet4, "onRequestGet");
+
+// api/datasets/[slug]/download.js
+function json11(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json11, "json");
+function safeFilename2(value) {
+  const filename = String(value || "dataset-download").replace(/[\r\n"\\/]/g, "_").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 180);
+  return filename && filename !== "." && filename !== ".." ? filename : "dataset-download";
+}
+__name(safeFilename2, "safeFilename");
+function contentType2(format) {
+  const types = {
+    csv: "text/csv; charset=utf-8",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    xls: "application/vnd.ms-excel",
+    zip: "application/zip",
+    json: "application/json",
+    parquet: "application/octet-stream"
+  };
+  return types[String(format || "").toLowerCase()] || "application/octet-stream";
+}
+__name(contentType2, "contentType");
+async function onRequestGet5({ params, env }) {
+  if (!env.REGISTRATIONS || !env.DATASETS_BUCKET) {
+    return json11({ error: "Dataset download service is temporarily unavailable." }, 503);
+  }
+  const slug = String(params?.slug || "").trim();
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+    return json11({ error: "Invalid dataset." }, 400);
+  }
+  try {
+    const dataset = await env.REGISTRATIONS.prepare(`
+      SELECT id, file_key, file_name, file_format
+      FROM datasets
+      WHERE slug = ?
+        AND status = 'published'
+      LIMIT 1
+    `).bind(slug).first();
+    if (!dataset || !dataset.file_key || !dataset.file_name) {
+      return json11({ error: "Dataset not found or unavailable." }, 404);
+    }
+    const expectedPrefix = `datasets/${dataset.id}/`;
+    if (!dataset.file_key.startsWith(expectedPrefix)) {
+      console.error("Dataset storage key failed validation.");
+      return json11({ error: "Dataset file is unavailable." }, 404);
+    }
+    const object = await env.DATASETS_BUCKET.get(dataset.file_key);
+    if (!object) {
+      return json11({ error: "Dataset file is currently unavailable." }, 404);
+    }
+    const filename = safeFilename2(dataset.file_name);
+    const headers = new Headers();
+    if (object.writeHttpMetadata) {
+      object.writeHttpMetadata(headers);
+    }
+    headers.set("Content-Type", contentType2(dataset.file_format));
+    headers.set("Content-Disposition", `attachment; filename="${filename}"`);
+    headers.set("X-Content-Type-Options", "nosniff");
+    headers.set("Cache-Control", "private, no-store");
+    if (Number.isFinite(object.size)) {
+      headers.set("Content-Length", String(object.size));
+    }
+    try {
+      await env.REGISTRATIONS.prepare(`
+        UPDATE datasets
+        SET download_count = download_count + 1
+        WHERE id = ?
+          AND status = 'published'
+      `).bind(dataset.id).run();
+    } catch (countError) {
+      console.warn("Dataset download counter update failed:", countError);
+    }
+    return new Response(object.body, {
+      status: 200,
+      headers
+    });
+  } catch (error) {
+    console.error("Dataset download failed:", error);
+    return json11({ error: "Unable to download this dataset at this time." }, 503);
+  }
+}
+__name(onRequestGet5, "onRequestGet");
+
+// api/datasets/[slug]/thumbnail.js
+async function onRequestGet6({ params, env }) {
+  if (!env.REGISTRATIONS || !env.DATASETS_BUCKET) {
+    return new Response("Not found", { status: 404 });
+  }
+  const slug = String(params.slug || "").slice(0, 140);
+  const dataset = await env.REGISTRATIONS.prepare(`
+    SELECT thumbnail_key FROM datasets WHERE slug = ? AND status = 'published' LIMIT 1
+  `).bind(slug).first();
+  if (!dataset?.thumbnail_key) return new Response("Not found", { status: 404 });
+  const object = await env.DATASETS_BUCKET.get(dataset.thumbnail_key);
+  if (!object) return new Response("Not found", { status: 404 });
+  const contentType3 = object.httpMetadata?.contentType;
+  if (!["image/png", "image/jpeg", "image/webp"].includes(contentType3)) {
+    return new Response("Not found", { status: 404 });
+  }
+  return new Response(object.body, {
+    headers: {
+      "Content-Type": contentType3,
+      "Cache-Control": "public, max-age=3600",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox"
+    }
+  });
+}
+__name(onRequestGet6, "onRequestGet");
+
+// api/admin/_resource-deletion.js
+function adminJson(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(adminJson, "adminJson");
+function validAdminOrigin(request) {
+  const origin = request.headers.get("Origin");
+  const requestUrl = new URL(request.url);
+  const fetchSite = request.headers.get("Sec-Fetch-Site");
+  return Boolean(
+    origin && origin === requestUrl.origin && (!fetchSite || fetchSite === "same-origin")
+  );
+}
+__name(validAdminOrigin, "validAdminOrigin");
+async function readDeletionRequest(request) {
+  if (!(request.headers.get("Content-Type") || "").toLowerCase().includes("application/json")) {
+    return { error: adminJson({ success: false, message: "Use application/json for this request." }, 415) };
+  }
+  const declaredLength = Number(request.headers.get("Content-Length") || 0);
+  if (declaredLength > 4096) {
+    return { error: adminJson({ success: false, message: "Request body is too large." }, 413) };
+  }
+  let body;
+  try {
+    const rawBody = await request.text();
+    if (new TextEncoder().encode(rawBody).byteLength > 4096) {
+      return { error: adminJson({ success: false, message: "Request body is too large." }, 413) };
+    }
+    body = JSON.parse(rawBody);
+  } catch {
+    return { error: adminJson({ success: false, message: "Invalid request body." }, 400) };
+  }
+  const id = typeof body?.id === "string" ? body.id.trim() : "";
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  const confirmName = typeof body?.confirmName === "string" ? body.confirmName.trim() : "";
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) {
+    return { error: adminJson({ success: false, message: "A valid resource ID is required." }, 400) };
+  }
+  if (reason.length < 10 || reason.length > 1e3) {
+    return { error: adminJson({ success: false, message: "Provide an audit reason between 10 and 1,000 characters." }, 400) };
+  }
+  return { id, reason, confirmName };
+}
+__name(readDeletionRequest, "readDeletionRequest");
+async function writeResourceAudit(db, {
+  resourceType,
+  resourceId,
+  resourceName,
+  action,
+  reason,
+  adminEmail
+}) {
+  await db.prepare(`
+    INSERT INTO admin_resource_audit (
+      id, resource_type, resource_id, resource_name,
+      action, reason, admin_email, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    crypto.randomUUID(),
+    resourceType,
+    resourceId,
+    resourceName,
+    action,
+    reason,
+    adminEmail,
+    Math.floor(Date.now() / 1e3)
+  ).run();
+}
+__name(writeResourceAudit, "writeResourceAudit");
+
+// api/admin/_upload.js
+async function parseMultipartForm(request, maxBytes) {
+  const contentType3 = request.headers.get("Content-Type") || "";
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    if (!/^\d+$/.test(contentLengthHeader)) {
+      return { form: null, error: "invalid_length" };
+    }
+    const contentLength = Number(contentLengthHeader);
+    if (!Number.isSafeInteger(contentLength) || contentLength > maxBytes) {
+      return { form: null, error: "too_large" };
+    }
+  }
+  if (!request.body) {
+    return { form: null, error: "invalid_form" };
+  }
+  const reader = request.body.getReader();
+  let totalBytes = 0;
+  let tooLarge = false;
+  const limitedStream = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          tooLarge = true;
+          try {
+            await reader.cancel();
+          } catch {
+          }
+          controller.error(new Error("UPLOAD_TOO_LARGE"));
+          return;
+        }
+        controller.enqueue(value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason);
+    }
+  });
+  try {
+    const response = new Response(limitedStream, {
+      headers: { "Content-Type": contentType3 }
+    });
+    const form = await response.formData();
+    return { form, error: null };
+  } catch {
+    return {
+      form: null,
+      error: tooLarge ? "too_large" : "invalid_form"
+    };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+    }
+  }
+}
+__name(parseMultipartForm, "parseMultipartForm");
+function validateUploadedFile(fileBytes, extension) {
+  if (!(fileBytes instanceof ArrayBuffer) || fileBytes.byteLength === 0) {
+    return { valid: false, reason: "empty_or_invalid" };
+  }
+  const bytes = new Uint8Array(fileBytes);
+  const view = new DataView(fileBytes);
+  const hasSignature = /* @__PURE__ */ __name((...signature) => signature.every((byte, index) => bytes[index] === byte), "hasSignature");
+  if (extension === "xls") {
+    return {
+      valid: hasSignature(208, 207, 17, 224, 161, 177, 26, 225),
+      reason: "invalid_xls"
+    };
+  }
+  if (extension === "parquet") {
+    const valid = bytes.length >= 12 && hasSignature(80, 65, 82, 49) && bytes.slice(-4).every(
+      (byte, index) => byte === [80, 65, 82, 49][index]
+    );
+    return { valid, reason: "invalid_parquet" };
+  }
+  if (extension === "csv" || extension === "json") {
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^\uFEFF/, "");
+      if (text.includes("\0")) {
+        return { valid: false, reason: "invalid_text" };
+      }
+      if (extension === "json") {
+        JSON.parse(text);
+      }
+      return { valid: text.trim().length > 0, reason: "invalid_text" };
+    } catch {
+      return {
+        valid: false,
+        reason: extension === "json" ? "invalid_json" : "invalid_text"
+      };
+    }
+  }
+  if (extension !== "zip" && extension !== "xlsx") {
+    return { valid: false, reason: "unsupported_format" };
+  }
+  if (bytes.length < 22) {
+    return { valid: false, reason: "invalid_zip" };
+  }
+  const minimumOffset = Math.max(0, bytes.length - 65557);
+  let endOffset = -1;
+  for (let offset = bytes.length - 22; offset >= minimumOffset; offset--) {
+    if (view.getUint32(offset, true) === 101010256 && offset + 22 + view.getUint16(offset + 20, true) === bytes.length) {
+      endOffset = offset;
+      break;
+    }
+  }
+  if (endOffset < 0) {
+    return { valid: false, reason: "invalid_zip" };
+  }
+  const diskNumber = view.getUint16(endOffset + 4, true);
+  const directoryDisk = view.getUint16(endOffset + 6, true);
+  const entriesOnDisk = view.getUint16(endOffset + 8, true);
+  const totalEntries = view.getUint16(endOffset + 10, true);
+  const directorySize = view.getUint32(endOffset + 12, true);
+  const directoryOffset = view.getUint32(endOffset + 16, true);
+  if (diskNumber !== 0 || directoryDisk !== 0 || entriesOnDisk !== totalEntries || totalEntries === 0 || totalEntries === 65535 || directorySize === 4294967295 || directoryOffset === 4294967295 || directoryOffset + directorySize > endOffset) {
+    return { valid: false, reason: "invalid_zip" };
+  }
+  const names = /* @__PURE__ */ new Set();
+  let position = directoryOffset;
+  const directoryEnd = directoryOffset + directorySize;
+  const decoder = new TextDecoder("utf-8");
+  try {
+    for (let index = 0; index < totalEntries; index++) {
+      if (position + 46 > directoryEnd || view.getUint32(position, true) !== 33639248) {
+        return { valid: false, reason: "invalid_zip" };
+      }
+      const filenameLength = view.getUint16(position + 28, true);
+      const extraLength = view.getUint16(position + 30, true);
+      const commentLength = view.getUint16(position + 32, true);
+      const entryEnd = position + 46 + filenameLength + extraLength + commentLength;
+      if (entryEnd > directoryEnd) {
+        return { valid: false, reason: "invalid_zip" };
+      }
+      const filename = decoder.decode(
+        bytes.slice(position + 46, position + 46 + filenameLength)
+      );
+      names.add(filename);
+      position = entryEnd;
+    }
+  } catch {
+    return { valid: false, reason: "invalid_zip" };
+  }
+  if (position !== directoryEnd) {
+    return { valid: false, reason: "invalid_zip" };
+  }
+  if (extension === "xlsx") {
+    const validWorkbook = names.has("[Content_Types].xml") && names.has("xl/workbook.xml");
+    return {
+      valid: validWorkbook,
+      reason: "invalid_xlsx"
+    };
+  }
+  return { valid: true, reason: null };
+}
+__name(validateUploadedFile, "validateUploadedFile");
+
+// api/admin/_image-upload.js
+var MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024;
+async function validateThumbnail(file) {
+  if (!file || typeof file.arrayBuffer !== "function" || file.size <= 0) {
+    return { valid: false, message: "Choose a thumbnail image." };
+  }
+  if (file.size > MAX_THUMBNAIL_BYTES) {
+    return { valid: false, message: "Thumbnail images must be 5 MB or smaller." };
+  }
+  const bytes = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  const isPng = bytes.length >= 8 && bytes[0] === 137 && bytes[1] === 80 && bytes[2] === 78 && bytes[3] === 71 && bytes[4] === 13 && bytes[5] === 10 && bytes[6] === 26 && bytes[7] === 10;
+  const isJpeg = bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
+  const isWebp = bytes.length >= 12 && String.fromCharCode(...bytes.slice(0, 4)) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP";
+  if (isPng) return { valid: true, contentType: "image/png", extension: "png" };
+  if (isJpeg) return { valid: true, contentType: "image/jpeg", extension: "jpg" };
+  if (isWebp) return { valid: true, contentType: "image/webp", extension: "webp" };
+  return { valid: false, message: "Use a valid PNG, JPG or WEBP image." };
+}
+__name(validateThumbnail, "validateThumbnail");
+async function storeThumbnail({ file, bucket, resourceType, resourceId, adminEmail }) {
+  if (!file || !file.size) return null;
+  const validation = await validateThumbnail(file);
+  if (!validation.valid) throw new Error(validation.message);
+  const key = `thumbnails/${resourceType}/${resourceId}/${crypto.randomUUID()}.${validation.extension}`;
+  const bytes = await file.arrayBuffer();
+  await bucket.put(key, bytes, {
+    httpMetadata: { contentType: validation.contentType, cacheControl: "public, max-age=3600" },
+    customMetadata: { resourceType, resourceId, uploadedBy: adminEmail }
+  });
+  return key;
+}
+__name(storeThumbnail, "storeThumbnail");
+
+// api/admin/competitions.js
+function json12(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json12, "json");
+var MAX_FILE_SIZE = 50 * 1024 * 1024;
+var ALLOWED_FORMATS = ["csv", "xlsx", "xls", "zip", "json", "parquet"];
+var ALLOWED_STATUSES = ["draft", "published", "upcoming", "active"];
+var ALLOWED_DIFFICULTIES = ["Beginner", "Intermediate", "Professional"];
+function validOrigin(request) {
+  const origin = request.headers.get("Origin");
+  const requestUrl = new URL(request.url);
+  const fetchSite = request.headers.get("Sec-Fetch-Site");
+  return Boolean(
+    origin && origin === requestUrl.origin && (!fetchSite || fetchSite === "same-origin")
+  );
+}
+__name(validOrigin, "validOrigin");
+function cleanText6(value, maxLength) {
+  return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+}
+__name(cleanText6, "cleanText");
+function validSlug(value) {
+  return typeof value === "string" && value.length >= 2 && value.length <= 140 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+}
+__name(validSlug, "validSlug");
+function safeFileName(value) {
+  return value.normalize("NFKD").replace(/[^a-zA-Z0-9._-]/g, "_").replace(/_+/g, "_").slice(-150);
+}
+__name(safeFileName, "safeFileName");
+function parseDate(value, required = false) {
+  if (typeof value !== "string" || !value.trim()) {
+    return required ? null : null;
+  }
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return null;
+  return Math.floor(timestamp / 1e3);
+}
+__name(parseDate, "parseDate");
+async function onRequestGet7({ env, data }) {
+  if (!data?.admin?.email) {
+    return json12({ success: false, message: "Administrator authentication required." }, 401);
+  }
+  if (!env.REGISTRATIONS) {
+    return json12({ success: false, message: "Competition service unavailable." }, 503);
+  }
+  try {
+    const result = await env.REGISTRATIONS.prepare(`
+      SELECT
+        c.id,
+        c.title,
+        c.slug,
+        c.description,
+        c.industry_id,
+        i.name AS industry_name,
+        c.difficulty,
+        c.instructions,
+        c.dataset_file_name,
+        c.dataset_file_format,
+        c.dataset_file_size_bytes,
+        c.thumbnail_key,
+        c.record_count,
+        c.registration_opens_at,
+        c.registration_closes_at,
+        c.starts_at,
+        c.ends_at,
+        CASE WHEN c.status IN ('upcoming', 'active') THEN CASE WHEN c.ends_at < unixepoch() THEN 'completed' WHEN c.starts_at <= unixepoch() THEN 'active' ELSE 'upcoming' END ELSE c.status END AS status,
+        c.created_at,
+        c.updated_at,
+        (
+          SELECT COUNT(*)
+          FROM competition_participants p
+          WHERE p.competition_id = c.id
+        ) AS participant_count,
+        (
+          SELECT COUNT(*)
+          FROM competition_project_submissions s
+          WHERE s.competition_id = c.id
+        ) AS submission_count
+      FROM competitions c
+      LEFT JOIN industries i ON i.id = c.industry_id
+      ORDER BY c.created_at DESC
+      LIMIT 100
+    `).all();
+    return json12({
+      success: true,
+      competitions: result.results || []
+    });
+  } catch (error) {
+    console.error("Admin competition listing failed:", error);
+    return json12({ success: false, message: "Unable to load competitions." }, 503);
+  }
+}
+__name(onRequestGet7, "onRequestGet");
+async function onRequestPost8({ request, env, data }) {
+  if (!data?.admin?.email) {
+    return json12({ success: false, message: "Administrator authentication required." }, 401);
+  }
+  if (!env.REGISTRATIONS || !env.DATASETS_BUCKET) {
+    return json12({ success: false, message: "Competition storage is not configured." }, 503);
+  }
+  if (!validOrigin(request)) {
+    return json12({ success: false, message: "Request origin is not permitted." }, 403);
+  }
+  if (!(request.headers.get("Content-Type") || "").toLowerCase().startsWith("multipart/form-data")) {
+    return json12({ success: false, message: "Use multipart/form-data for competition uploads." }, 415);
+  }
+  const uploadResult = await parseMultipartForm(
+    request,
+    MAX_FILE_SIZE + 6 * 1024 * 1024
+  );
+  if (uploadResult.error === "too_large") {
+    return json12({ success: false, message: "Upload request is too large." }, 413);
+  }
+  if (uploadResult.error === "invalid_length") {
+    return json12({ success: false, message: "Invalid Content-Length header." }, 400);
+  }
+  if (uploadResult.error || !uploadResult.form) {
+    return json12({ success: false, message: "Invalid upload form." }, 400);
+  }
+  const form = uploadResult.form;
+  const editingId = cleanText6(form.get("id"), 100);
+  const title = cleanText6(form.get("title"), 150);
+  const slug = cleanText6(form.get("slug"), 140).toLowerCase();
+  const description = cleanText6(form.get("description"), 3e3);
+  const industryId = cleanText6(form.get("industry_id"), 80) || null;
+  const difficulty = cleanText6(form.get("difficulty"), 30);
+  const instructions = cleanText6(form.get("instructions"), 1e4);
+  const requestedStatus = cleanText6(form.get("status"), 20);
+  const recordValue = cleanText6(form.get("record_count"), 20);
+  const recordCount = recordValue === "" ? null : Number(recordValue);
+  const registrationOpens = parseDate(form.get("registration_opens_at"));
+  const registrationCloses = parseDate(form.get("registration_closes_at"));
+  const startsAt = parseDate(form.get("starts_at"), true);
+  const endsAt = parseDate(form.get("ends_at"), true);
+  const file = form.get("file");
+  const thumbnail = form.get("thumbnail");
+  const reason = cleanText6(form.get("reason"), 1e3);
+  let existing = null;
+  if (editingId) {
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(editingId)) return json12({ success: false, message: "Invalid competition record." }, 400);
+    existing = await env.REGISTRATIONS.prepare(`SELECT id, title, status, dataset_file_key, dataset_file_name, dataset_file_format, dataset_file_size_bytes, thumbnail_key FROM competitions WHERE id = ? LIMIT 1`).bind(editingId).first();
+    if (!existing) return json12({ success: false, message: "Competition draft not found. Refresh the records and try again." }, 404);
+    if (existing.status === "archived") return json12({ success: false, message: "Archived competitions cannot be edited." }, 409);
+    if (existing.status !== "draft" && reason.length < 10) return json12({ success: false, message: "Provide an audit reason of at least 10 characters when editing a published competition." }, 400);
+  }
+  if (!title || !description || !instructions || !validSlug(slug)) {
+    return json12({
+      success: false,
+      message: "Complete the required competition details and use a valid URL slug."
+    }, 400);
+  }
+  if (!ALLOWED_DIFFICULTIES.includes(difficulty)) {
+    return json12({ success: false, message: "Select a valid difficulty level." }, 400);
+  }
+  if (!ALLOWED_STATUSES.includes(requestedStatus)) {
+    return json12({ success: false, message: "Select draft or publish status." }, 400);
+  }
+  if (!startsAt || !endsAt || endsAt <= startsAt) {
+    return json12({ success: false, message: "Enter valid competition start and end dates. The end must be after the start." }, 400);
+  }
+  if (form.get("registration_opens_at") && !registrationOpens) {
+    return json12({ success: false, message: "Enter a valid registration opening date." }, 400);
+  }
+  if (form.get("registration_closes_at") && !registrationCloses) {
+    return json12({ success: false, message: "Enter a valid registration closing date." }, 400);
+  }
+  if (registrationOpens && registrationCloses && registrationCloses <= registrationOpens) {
+    return json12({ success: false, message: "Registration closing must be after registration opening." }, 400);
+  }
+  if (recordCount !== null && (!Number.isSafeInteger(recordCount) || recordCount < 0)) {
+    return json12({ success: false, message: "Record count must be a non-negative whole number." }, 400);
+  }
+  const hasFile = Boolean(file && typeof file.arrayBuffer === "function" && file.size > 0);
+  if (!hasFile && !existing) {
+    return json12({ success: false, message: "Select a competition dataset or challenge package to upload." }, 400);
+  }
+  if (hasFile && file.size > MAX_FILE_SIZE) {
+    return json12({ success: false, message: "The maximum upload size is 50 MB." }, 413);
+  }
+  const originalName = hasFile ? typeof file.name === "string" ? file.name : "" : existing.dataset_file_name;
+  const extension = hasFile ? originalName.split(".").pop()?.toLowerCase() : existing.dataset_file_format;
+  if (hasFile && !ALLOWED_FORMATS.includes(extension)) {
+    return json12({
+      success: false,
+      message: "Allowed file formats: CSV, XLSX, XLS, ZIP, JSON and Parquet."
+    }, 400);
+  }
+  const fileBytes = hasFile ? await file.arrayBuffer() : null;
+  const fileValidation = hasFile ? validateUploadedFile(fileBytes, extension) : { valid: true };
+  if (!fileValidation.valid) {
+    return json12({
+      success: false,
+      message: "The uploaded file contents do not match the selected file format."
+    }, 400);
+  }
+  if (industryId) {
+    let industry;
+    try {
+      industry = await env.REGISTRATIONS.prepare(
+        "SELECT id FROM industries WHERE id = ? LIMIT 1"
+      ).bind(industryId).first();
+    } catch (error) {
+      console.error("Competition industry lookup failed:", error);
+      return json12({
+        success: false,
+        message: "Unable to validate the selected industry. Please try again."
+      }, 503);
+    }
+    if (!industry) {
+      return json12({ success: false, message: "Select a valid industry." }, 400);
+    }
+  }
+  const id = editingId || crypto.randomUUID();
+  const storedName = hasFile ? safeFileName(originalName) : existing.dataset_file_name;
+  if (!storedName || !storedName.includes(".")) {
+    return json12({ success: false, message: "Invalid upload filename." }, 400);
+  }
+  const fileKey = hasFile ? `competitions/${id}/${storedName}` : existing.dataset_file_key;
+  const now = Math.floor(Date.now() / 1e3);
+  const status = requestedStatus === "draft" ? "draft" : startsAt > now ? "upcoming" : endsAt < now ? "completed" : "active";
+  let thumbnailKey = existing?.thumbnail_key || null;
+  let uploadedThumbnailKey = null;
+  try {
+    if (hasFile) await env.DATASETS_BUCKET.put(fileKey, fileBytes, {
+      httpMetadata: {
+        contentType: "application/octet-stream"
+      },
+      customMetadata: {
+        competitionId: id,
+        uploadedBy: data.admin.email
+      }
+    });
+    if (thumbnail && typeof thumbnail.arrayBuffer === "function" && thumbnail.size > 0) {
+      uploadedThumbnailKey = await storeThumbnail({ file: thumbnail, bucket: env.DATASETS_BUCKET, resourceType: "competitions", resourceId: id, adminEmail: data.admin.email });
+      thumbnailKey = uploadedThumbnailKey;
+    }
+    if (existing) {
+      const updateStatement = env.REGISTRATIONS.prepare(`
+        UPDATE competitions SET title = ?, slug = ?, description = ?, industry_id = ?, difficulty = ?,
+          instructions = ?, dataset_file_key = ?, dataset_file_name = ?, dataset_file_format = ?,
+          dataset_file_size_bytes = ?, record_count = ?, registration_opens_at = ?, registration_closes_at = ?,
+          starts_at = ?, ends_at = ?, status = ?, thumbnail_key = ?, updated_at = ? WHERE id = ?
+      `).bind(
+        title,
+        slug,
+        description,
+        industryId,
+        difficulty,
+        instructions,
+        fileKey,
+        storedName,
+        extension,
+        hasFile ? file.size : existing.dataset_file_size_bytes,
+        recordCount,
+        registrationOpens,
+        registrationCloses,
+        startsAt,
+        endsAt,
+        status,
+        thumbnailKey,
+        now,
+        id
+      );
+      if (existing.status !== "draft") {
+        const auditStatement = env.REGISTRATIONS.prepare(`
+          INSERT INTO admin_resource_audit (id, resource_type, resource_id, resource_name, action, reason, admin_email, created_at)
+          VALUES (?, 'competition', ?, ?, 'updated', ?, ?, ?)
+        `).bind(crypto.randomUUID(), id, title, reason, data.admin.email, now);
+        await env.REGISTRATIONS.batch([updateStatement, auditStatement]);
+      } else {
+        await updateStatement.run();
+      }
+      if (hasFile && existing.dataset_file_key && existing.dataset_file_key !== fileKey) {
+        try {
+          await env.DATASETS_BUCKET.delete(existing.dataset_file_key);
+        } catch (cleanupError) {
+          console.error("Old competition dataset cleanup failed:", cleanupError);
+        }
+      }
+      if (uploadedThumbnailKey && existing.thumbnail_key && existing.thumbnail_key !== uploadedThumbnailKey) {
+        try {
+          await env.DATASETS_BUCKET.delete(existing.thumbnail_key);
+        } catch (cleanupError) {
+          console.error("Old competition thumbnail cleanup failed:", cleanupError);
+        }
+      }
+    } else {
+      await env.REGISTRATIONS.prepare(`
+        INSERT INTO competitions (
+          id, title, slug, description, industry_id, difficulty, instructions, dataset_file_key,
+          dataset_file_name, dataset_file_format, dataset_file_size_bytes, record_count,
+          registration_opens_at, registration_closes_at, starts_at, ends_at, status, thumbnail_key,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        id,
+        title,
+        slug,
+        description,
+        industryId,
+        difficulty,
+        instructions,
+        fileKey,
+        storedName,
+        extension,
+        file.size,
+        recordCount,
+        registrationOpens,
+        registrationCloses,
+        startsAt,
+        endsAt,
+        status,
+        thumbnailKey,
+        now,
+        now
+      ).run();
+    }
+    return json12({
+      success: true,
+      message: existing ? status === "draft" ? "Competition draft updated." : `Competition updated and published as ${status}.` : status === "draft" ? "Competition uploaded and saved as a draft." : `Competition uploaded and published as ${status}.`,
+      competition: {
+        id,
+        title,
+        slug,
+        status,
+        dataset_file_name: storedName,
+        dataset_file_size_bytes: hasFile ? file.size : existing.dataset_file_size_bytes,
+        thumbnail_key: thumbnailKey
+      }
+    }, existing ? 200 : 201);
+  } catch (error) {
+    console.error("Competition upload failed:", error);
+    try {
+      if (hasFile) await env.DATASETS_BUCKET.delete(fileKey);
+      if (uploadedThumbnailKey) await env.DATASETS_BUCKET.delete(uploadedThumbnailKey);
+    } catch (cleanupError) {
+      console.error("Competition upload cleanup failed:", cleanupError);
+    }
+    if (String(error?.message || "").toLowerCase().includes("unique")) {
+      return json12({
+        success: false,
+        message: "That competition URL slug is already in use. Choose another slug."
+      }, 409);
+    }
+    return json12({
+      success: false,
+      message: "The competition could not be saved. Please try again."
+    }, 503);
+  }
+}
+__name(onRequestPost8, "onRequestPost");
+async function onRequestDelete({ request, env, data }) {
+  if (!data?.admin?.email) {
+    return adminJson({ success: false, message: "Administrator authentication required." }, 401);
+  }
+  if (!env.REGISTRATIONS || !env.DATASETS_BUCKET) {
+    return adminJson({ success: false, message: "Competition storage is not configured." }, 503);
+  }
+  if (!validAdminOrigin(request)) {
+    return adminJson({ success: false, message: "Request origin is not permitted." }, 403);
+  }
+  const input = await readDeletionRequest(request);
+  if (input.error) return input.error;
+  const { id, reason, confirmName } = input;
+  let competition;
+  try {
+    competition = await env.REGISTRATIONS.prepare(`
+      SELECT
+        c.id, c.title, c.dataset_file_key, c.thumbnail_key,
+        (SELECT COUNT(*) FROM competition_participants p
+          WHERE p.competition_id = c.id) AS participant_count,
+        (SELECT COUNT(*) FROM competition_project_submissions s
+          WHERE s.competition_id = c.id) AS project_submission_count,
+        (SELECT COUNT(*) FROM competition_submissions s
+          WHERE s.competition_id = c.id) AS legacy_submission_count
+      FROM competitions c
+      WHERE c.id = ?
+      LIMIT 1
+    `).bind(id).first();
+  } catch (error) {
+    console.error("Competition deletion lookup failed:", error);
+    return adminJson({ success: false, message: "Unable to verify competition history before deletion." }, 503);
+  }
+  if (!competition) {
+    return adminJson({ success: false, message: "Competition not found. Refresh the records and try again." }, 404);
+  }
+  if (confirmName !== competition.title) {
+    return adminJson({ success: false, message: "The confirmation title does not match this competition." }, 409);
+  }
+  const now = Math.floor(Date.now() / 1e3);
+  let resourceDeleted = false;
+  try {
+    await writeResourceAudit(env.REGISTRATIONS, {
+      resourceType: "competition",
+      resourceId: competition.id,
+      resourceName: competition.title,
+      action: "delete_requested",
+      reason,
+      adminEmail: data.admin.email
+    });
+    await env.REGISTRATIONS.prepare(`
+      UPDATE competitions
+      SET status = 'archived', updated_at = ?
+      WHERE id = ?
+    `).bind(now, id).run();
+    const history = await env.REGISTRATIONS.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM competition_participants p
+          WHERE p.competition_id = ?) AS participant_count,
+        (SELECT COUNT(*) FROM competition_project_submissions s
+          WHERE s.competition_id = ?) AS project_submission_count,
+        (SELECT COUNT(*) FROM competition_submissions s
+          WHERE s.competition_id = ?) AS legacy_submission_count
+    `).bind(id, id, id).first();
+    const participantCount = Number(history?.participant_count || 0);
+    const projectSubmissionCount = Number(history?.project_submission_count || 0);
+    const legacySubmissionCount = Number(history?.legacy_submission_count || 0);
+    const hasHistory = participantCount > 0 || projectSubmissionCount > 0 || legacySubmissionCount > 0;
+    if (hasHistory) {
+      await writeResourceAudit(env.REGISTRATIONS, {
+        resourceType: "competition",
+        resourceId: competition.id,
+        resourceName: competition.title,
+        action: "archived",
+        reason,
+        adminEmail: data.admin.email
+      });
+      return adminJson({
+        success: true,
+        action: "archived",
+        participant_count: participantCount,
+        submission_count: projectSubmissionCount + legacySubmissionCount,
+        message: "This competition has participant or submission history. It was archived instead of permanently deleted. Its dataset and historical records were preserved."
+      });
+    }
+    if (competition.dataset_file_key) await env.DATASETS_BUCKET.delete(competition.dataset_file_key);
+    if (competition.thumbnail_key) await env.DATASETS_BUCKET.delete(competition.thumbnail_key);
+    await env.REGISTRATIONS.prepare(
+      "DELETE FROM competitions WHERE id = ?"
+    ).bind(id).run();
+    resourceDeleted = true;
+    await writeResourceAudit(env.REGISTRATIONS, {
+      resourceType: "competition",
+      resourceId: competition.id,
+      resourceName: competition.title,
+      action: "deleted",
+      reason,
+      adminEmail: data.admin.email
+    });
+    return adminJson({
+      success: true,
+      action: "deleted",
+      message: "Competition and its stored challenge file were deleted. The administrative audit record was preserved."
+    });
+  } catch (error) {
+    console.error("Competition deletion failed:", error);
+    if (!resourceDeleted) {
+      try {
+        await writeResourceAudit(env.REGISTRATIONS, {
+          resourceType: "competition",
+          resourceId: competition.id,
+          resourceName: competition.title,
+          action: "delete_failed",
+          reason,
+          adminEmail: data.admin.email
+        });
+      } catch (auditError) {
+        console.error("Competition deletion failure audit could not be recorded:", auditError);
+      }
+    }
+    return adminJson({
+      success: false,
+      message: resourceDeleted ? "The competition record was deleted, but the final audit event could not be confirmed. Contact an administrator to reconcile the audit history." : "Competition deletion did not complete. The record has been kept archived for safety. Refresh and contact an administrator if it remains unavailable."
+    }, 503);
+  }
+}
+__name(onRequestDelete, "onRequestDelete");
+async function onRequestPut(context) {
+  return onRequestPost8(context);
+}
+__name(onRequestPut, "onRequestPut");
+
+// api/admin/datasets.js
+function json13(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json13, "json");
+var MAX_FILE_SIZE2 = 50 * 1024 * 1024;
+var ALLOWED_FORMATS2 = ["csv", "xlsx", "xls", "zip", "json", "parquet"];
+var ALLOWED_STATUSES2 = ["draft", "published"];
+function validOrigin2(request) {
+  const origin = request.headers.get("Origin");
+  const requestUrl = new URL(request.url);
+  const fetchSite = request.headers.get("Sec-Fetch-Site");
+  return Boolean(
+    origin && origin === requestUrl.origin && (!fetchSite || fetchSite === "same-origin")
+  );
+}
+__name(validOrigin2, "validOrigin");
+function cleanText7(value, maxLength) {
+  return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+}
+__name(cleanText7, "cleanText");
+function parseList(value, maxItems, maxLength) {
+  try {
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return null;
+    const cleaned = parsed.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean).slice(0, maxItems);
+    if (cleaned.some((item) => item.length > maxLength)) return null;
+    return cleaned;
+  } catch {
+    return null;
+  }
+}
+__name(parseList, "parseList");
+function validSlug2(value) {
+  return typeof value === "string" && value.length >= 2 && value.length <= 140 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+}
+__name(validSlug2, "validSlug");
+function safeFileName2(value) {
+  return value.normalize("NFKD").replace(/[^a-zA-Z0-9._-]/g, "_").replace(/_+/g, "_").slice(-150);
+}
+__name(safeFileName2, "safeFileName");
+async function onRequestGet8({ env, data }) {
+  if (!data?.admin?.email) {
+    return json13({ success: false, message: "Administrator authentication required." }, 401);
+  }
+  if (!env.REGISTRATIONS) {
+    return json13({ success: false, message: "Dataset service unavailable." }, 503);
+  }
+  try {
+    const result = await env.REGISTRATIONS.prepare(`
+      SELECT
+        d.id,
+        d.industry_id,
+        i.name AS industry_name,
+        d.title,
+        d.slug,
+        d.description,
+        d.difficulty,
+        d.file_name,
+        d.file_format,
+        d.file_size_bytes,
+        d.thumbnail_key,
+        d.record_count,
+        d.column_count,
+        d.learning_objectives,
+        d.tags,
+        d.status,
+        d.download_count,
+        d.created_at,
+        d.updated_at,
+        d.published_at
+      FROM datasets d
+      JOIN industries i ON i.id = d.industry_id
+      ORDER BY d.created_at DESC
+      LIMIT 100
+    `).all();
+    const datasets = (result.results || []).map((item) => {
+      let objectives = [];
+      let tags = [];
+      try {
+        objectives = JSON.parse(item.learning_objectives || "[]");
+        if (!Array.isArray(objectives)) objectives = [];
+      } catch {
+      }
+      try {
+        tags = JSON.parse(item.tags || "[]");
+        if (!Array.isArray(tags)) tags = [];
+      } catch {
+      }
+      return {
+        ...item,
+        learning_objectives: objectives,
+        tags
+      };
+    });
+    return json13({ success: true, datasets });
+  } catch (error) {
+    console.error("Admin dataset listing failed:", error);
+    return json13({ success: false, message: "Unable to load datasets." }, 503);
+  }
+}
+__name(onRequestGet8, "onRequestGet");
+async function onRequestPost9({ request, env, data }) {
+  if (!data?.admin?.email) {
+    return json13({ success: false, message: "Administrator authentication required." }, 401);
+  }
+  if (!env.REGISTRATIONS || !env.DATASETS_BUCKET) {
+    return json13({ success: false, message: "Dataset storage is not configured." }, 503);
+  }
+  if (!validOrigin2(request)) {
+    return json13({ success: false, message: "Request origin is not permitted." }, 403);
+  }
+  if (!(request.headers.get("Content-Type") || "").toLowerCase().startsWith("multipart/form-data")) {
+    return json13({ success: false, message: "Use multipart/form-data for dataset uploads." }, 415);
+  }
+  const uploadResult = await parseMultipartForm(
+    request,
+    MAX_FILE_SIZE2 + 6 * 1024 * 1024
+  );
+  if (uploadResult.error === "too_large") {
+    return json13({ success: false, message: "Upload request is too large." }, 413);
+  }
+  if (uploadResult.error === "invalid_length") {
+    return json13({ success: false, message: "Invalid Content-Length header." }, 400);
+  }
+  if (uploadResult.error || !uploadResult.form) {
+    return json13({ success: false, message: "Invalid upload form." }, 400);
+  }
+  const form = uploadResult.form;
+  const editingId = cleanText7(form.get("id"), 100);
+  const industryId = cleanText7(form.get("industry_id"), 80);
+  const title = cleanText7(form.get("title"), 150);
+  const slug = cleanText7(form.get("slug"), 140).toLowerCase();
+  const description = cleanText7(form.get("description"), 3e3);
+  const difficulty = cleanText7(form.get("difficulty"), 30);
+  const status = cleanText7(form.get("status"), 20);
+  const objectives = parseList(form.get("learning_objectives"), 10, 300);
+  const tags = parseList(form.get("tags"), 20, 60);
+  const recordCount = Number(form.get("record_count"));
+  const columnCount = Number(form.get("column_count"));
+  const file = form.get("file");
+  const thumbnail = form.get("thumbnail");
+  let existing = null;
+  if (editingId) {
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(editingId)) return json13({ success: false, message: "Invalid dataset record." }, 400);
+    existing = await env.REGISTRATIONS.prepare(`SELECT id, title, file_key, file_name, file_format, file_size_bytes, thumbnail_key, published_at FROM datasets WHERE id = ? LIMIT 1`).bind(editingId).first();
+    if (!existing) return json13({ success: false, message: "Dataset draft not found. Refresh the records and try again." }, 404);
+    if (existing.status === "archived") return json13({ success: false, message: "Archived datasets cannot be edited." }, 409);
+  }
+  if (!industryId || !title || !description || !validSlug2(slug)) {
+    return json13({ success: false, message: "Complete the required dataset details and use a valid URL slug." }, 400);
+  }
+  if (!["Beginner", "Intermediate", "Professional"].includes(difficulty)) {
+    return json13({ success: false, message: "Select a valid difficulty level." }, 400);
+  }
+  if (!ALLOWED_STATUSES2.includes(status)) {
+    return json13({ success: false, message: "Select draft or published status." }, 400);
+  }
+  if (!objectives || objectives.length < 4) {
+    return json13({ success: false, message: "Provide at least four learning objectives." }, 400);
+  }
+  if (!tags) {
+    return json13({ success: false, message: "Tags must be submitted as a valid list." }, 400);
+  }
+  if (!Number.isSafeInteger(recordCount) || recordCount < 0 || !Number.isSafeInteger(columnCount) || columnCount < 0) {
+    return json13({ success: false, message: "Record count and column count must be non-negative whole numbers." }, 400);
+  }
+  const hasFile = Boolean(file && typeof file.arrayBuffer === "function" && file.size > 0);
+  if (!hasFile && !existing) {
+    return json13({ success: false, message: "Select a dataset package to upload." }, 400);
+  }
+  if (hasFile && file.size > MAX_FILE_SIZE2) {
+    return json13({ success: false, message: "The maximum upload size is 50 MB." }, 413);
+  }
+  const originalName = hasFile ? typeof file.name === "string" ? file.name : "" : existing.file_name;
+  const extension = hasFile ? originalName.split(".").pop()?.toLowerCase() : existing.file_format;
+  if (hasFile && !ALLOWED_FORMATS2.includes(extension)) {
+    return json13({ success: false, message: "Allowed file formats: CSV, XLSX, XLS, ZIP, JSON and Parquet." }, 400);
+  }
+  const fileBytes = hasFile ? await file.arrayBuffer() : null;
+  const fileValidation = hasFile ? validateUploadedFile(fileBytes, extension) : { valid: true };
+  if (!fileValidation.valid) {
+    return json13({
+      success: false,
+      message: "The uploaded file contents do not match the selected file format."
+    }, 400);
+  }
+  let industry;
+  try {
+    industry = await env.REGISTRATIONS.prepare(
+      "SELECT id FROM industries WHERE id = ? LIMIT 1"
+    ).bind(industryId).first();
+  } catch (error) {
+    console.error("Dataset industry lookup failed:", error);
+    return json13({
+      success: false,
+      message: "Unable to validate the selected industry. Please try again."
+    }, 503);
+  }
+  if (!industry) {
+    return json13({ success: false, message: "Select a valid industry." }, 400);
+  }
+  const id = editingId || crypto.randomUUID();
+  const storedName = hasFile ? safeFileName2(originalName) : existing.file_name;
+  if (!storedName || !storedName.includes(".")) {
+    return json13({ success: false, message: "Invalid upload filename." }, 400);
+  }
+  const fileKey = hasFile ? `datasets/${id}/${storedName}` : existing.file_key;
+  const now = Math.floor(Date.now() / 1e3);
+  let thumbnailKey = existing?.thumbnail_key || null;
+  let uploadedThumbnailKey = null;
+  try {
+    if (hasFile) await env.DATASETS_BUCKET.put(fileKey, fileBytes, {
+      httpMetadata: {
+        contentType: "application/octet-stream"
+      },
+      customMetadata: {
+        datasetId: id,
+        uploadedBy: data.admin.email
+      }
+    });
+    if (thumbnail && typeof thumbnail.arrayBuffer === "function" && thumbnail.size > 0) {
+      uploadedThumbnailKey = await storeThumbnail({ file: thumbnail, bucket: env.DATASETS_BUCKET, resourceType: "datasets", resourceId: id, adminEmail: data.admin.email });
+      thumbnailKey = uploadedThumbnailKey;
+    }
+    if (existing) {
+      await env.REGISTRATIONS.prepare(`
+        UPDATE datasets SET industry_id = ?, title = ?, slug = ?, description = ?, difficulty = ?,
+          file_key = ?, file_name = ?, file_format = ?, file_size_bytes = ?, record_count = ?,
+          column_count = ?, learning_objectives = ?, tags = ?, status = ?, thumbnail_key = ?,
+          updated_at = ?, published_at = CASE WHEN ? = 'published' THEN COALESCE(published_at, ?) ELSE NULL END
+        WHERE id = ?
+      `).bind(
+        industryId,
+        title,
+        slug,
+        description,
+        difficulty,
+        fileKey,
+        storedName,
+        extension,
+        hasFile ? file.size : existing.file_size_bytes,
+        recordCount,
+        columnCount,
+        JSON.stringify(objectives),
+        JSON.stringify(tags),
+        status,
+        thumbnailKey,
+        now,
+        status,
+        now,
+        id
+      ).run();
+      if (hasFile && existing.file_key && existing.file_key !== fileKey) {
+        try {
+          await env.DATASETS_BUCKET.delete(existing.file_key);
+        } catch (cleanupError) {
+          console.error("Old dataset file cleanup failed:", cleanupError);
+        }
+      }
+      if (uploadedThumbnailKey && existing.thumbnail_key && existing.thumbnail_key !== uploadedThumbnailKey) {
+        try {
+          await env.DATASETS_BUCKET.delete(existing.thumbnail_key);
+        } catch (cleanupError) {
+          console.error("Old dataset thumbnail cleanup failed:", cleanupError);
+        }
+      }
+    } else {
+      await env.REGISTRATIONS.prepare(`
+        INSERT INTO datasets (
+          id, industry_id, title, slug, description, difficulty, file_key, file_name, file_format,
+          file_size_bytes, record_count, column_count, learning_objectives, tags, status,
+          thumbnail_key, created_at, updated_at, published_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        id,
+        industryId,
+        title,
+        slug,
+        description,
+        difficulty,
+        fileKey,
+        storedName,
+        extension,
+        file.size,
+        recordCount,
+        columnCount,
+        JSON.stringify(objectives),
+        JSON.stringify(tags),
+        status,
+        thumbnailKey,
+        now,
+        now,
+        status === "published" ? now : null
+      ).run();
+    }
+    return json13({
+      success: true,
+      message: existing ? status === "published" ? "Dataset updated and published." : "Dataset draft updated." : status === "published" ? "Dataset uploaded and published." : "Dataset uploaded and saved as a draft.",
+      dataset: {
+        id,
+        title,
+        slug,
+        status,
+        file_name: storedName,
+        file_size_bytes: hasFile ? file.size : existing.file_size_bytes,
+        thumbnail_key: thumbnailKey
+      }
+    }, existing ? 200 : 201);
+  } catch (error) {
+    console.error("Dataset upload failed:", error);
+    try {
+      if (hasFile) await env.DATASETS_BUCKET.delete(fileKey);
+      if (uploadedThumbnailKey) await env.DATASETS_BUCKET.delete(uploadedThumbnailKey);
+    } catch (cleanupError) {
+      console.error("Dataset upload cleanup failed:", cleanupError);
+    }
+    if (String(error?.message || "").toLowerCase().includes("unique")) {
+      return json13({ success: false, message: "That dataset URL slug is already in use. Choose another slug." }, 409);
+    }
+    return json13({ success: false, message: "The dataset could not be saved. Please try again." }, 503);
+  }
+}
+__name(onRequestPost9, "onRequestPost");
+async function onRequestDelete2({ request, env, data }) {
+  if (!data?.admin?.email) {
+    return adminJson({ success: false, message: "Administrator authentication required." }, 401);
+  }
+  if (!env.REGISTRATIONS || !env.DATASETS_BUCKET) {
+    return adminJson({ success: false, message: "Dataset storage is not configured." }, 503);
+  }
+  if (!validAdminOrigin(request)) {
+    return adminJson({ success: false, message: "Request origin is not permitted." }, 403);
+  }
+  const input = await readDeletionRequest(request);
+  if (input.error) return input.error;
+  const { id, reason, confirmName } = input;
+  let dataset;
+  try {
+    dataset = await env.REGISTRATIONS.prepare(`
+      SELECT id, title, file_key, thumbnail_key
+      FROM datasets
+      WHERE id = ?
+      LIMIT 1
+    `).bind(id).first();
+  } catch (error) {
+    console.error("Dataset deletion lookup failed:", error);
+    return adminJson({ success: false, message: "Unable to verify the dataset before deletion." }, 503);
+  }
+  if (!dataset) {
+    return adminJson({ success: false, message: "Dataset not found. Refresh the records and try again." }, 404);
+  }
+  if (confirmName !== dataset.title) {
+    return adminJson({ success: false, message: "The confirmation title does not match this dataset." }, 409);
+  }
+  const now = Math.floor(Date.now() / 1e3);
+  let resourceDeleted = false;
+  try {
+    await writeResourceAudit(env.REGISTRATIONS, {
+      resourceType: "dataset",
+      resourceId: dataset.id,
+      resourceName: dataset.title,
+      action: "delete_requested",
+      reason,
+      adminEmail: data.admin.email
+    });
+    await env.REGISTRATIONS.prepare(
+      "UPDATE datasets SET status = 'archived', updated_at = ? WHERE id = ?"
+    ).bind(now, id).run();
+    if (dataset.file_key) await env.DATASETS_BUCKET.delete(dataset.file_key);
+    if (dataset.thumbnail_key) await env.DATASETS_BUCKET.delete(dataset.thumbnail_key);
+    await env.REGISTRATIONS.prepare(
+      "DELETE FROM datasets WHERE id = ?"
+    ).bind(id).run();
+    resourceDeleted = true;
+    await writeResourceAudit(env.REGISTRATIONS, {
+      resourceType: "dataset",
+      resourceId: dataset.id,
+      resourceName: dataset.title,
+      action: "deleted",
+      reason,
+      adminEmail: data.admin.email
+    });
+    return adminJson({
+      success: true,
+      action: "deleted",
+      message: "Dataset and its stored file were deleted. The administrative audit record was preserved."
+    });
+  } catch (error) {
+    console.error("Dataset deletion failed:", error);
+    if (!resourceDeleted) {
+      try {
+        await writeResourceAudit(env.REGISTRATIONS, {
+          resourceType: "dataset",
+          resourceId: dataset.id,
+          resourceName: dataset.title,
+          action: "delete_failed",
+          reason,
+          adminEmail: data.admin.email
+        });
+      } catch (auditError) {
+        console.error("Dataset deletion failure audit could not be recorded:", auditError);
+      }
+    }
+    return adminJson({
+      success: false,
+      message: resourceDeleted ? "The dataset record was deleted, but the final audit event could not be confirmed. Contact an administrator to reconcile the audit history." : "Dataset deletion did not complete. The record has been kept archived for safety. Refresh and contact an administrator if it remains unavailable."
+    }, 503);
+  }
+}
+__name(onRequestDelete2, "onRequestDelete");
+async function onRequestPut2(context) {
+  return onRequestPost9(context);
+}
+__name(onRequestPut2, "onRequestPut");
+
+// api/admin/me.js
+async function onRequestGet9(context) {
+  const admin = context.data?.admin;
+  if (!admin?.email) {
+    return new Response(
+      JSON.stringify({
+        success: false,
+        message: "Administrator authentication required."
+      }),
+      {
+        status: 401,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store"
+        }
+      }
+    );
+  }
+  return new Response(
+    JSON.stringify({
+      success: true,
+      admin: {
+        email: admin.email
+      }
+    }),
+    {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      }
+    }
+  );
+}
+__name(onRequestGet9, "onRequestGet");
+
+// api/admin/reviews.js
+function json14(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json14, "json");
+var VALID_STATUSES = [
+  "submitted",
+  "reviewing",
+  "shortlisted",
+  "winner",
+  "not_selected",
+  "requires_revision"
+];
+async function readTextWithLimit3(request, maxBytes) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+__name(readTextWithLimit3, "readTextWithLimit");
+async function onRequestPost10({ request, env, data }) {
+  const reviewerEmail = data?.admin?.email;
+  if (!reviewerEmail) {
+    return json14({
+      success: false,
+      message: "Administrator authentication required."
+    }, 401);
+  }
+  if (!env.REGISTRATIONS) {
+    return json14({
+      success: false,
+      message: "The review service is unavailable."
+    }, 503);
+  }
+  const origin = request.headers.get("Origin");
+  const requestUrl = new URL(request.url);
+  if (!origin || origin !== requestUrl.origin || request.headers.get("Sec-Fetch-Site") && request.headers.get("Sec-Fetch-Site") !== "same-origin") {
+    return json14({
+      success: false,
+      message: "Request origin is not permitted."
+    }, 403);
+  }
+  const contentType3 = request.headers.get("Content-Type") || "";
+  if (!contentType3.toLowerCase().startsWith("application/json")) {
+    return json14({
+      success: false,
+      message: "Content-Type must be application/json."
+    }, 415);
+  }
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    if (!/^\d+$/.test(contentLengthHeader)) {
+      return json14({
+        success: false,
+        message: "Invalid Content-Length header."
+      }, 400);
+    }
+    const contentLength = Number(contentLengthHeader);
+    if (!Number.isSafeInteger(contentLength) || contentLength > 16384) {
+      return json14({
+        success: false,
+        message: "Request body is too large."
+      }, 413);
+    }
+  }
+  let body;
+  try {
+    const rawBody = await readTextWithLimit3(request, 16384);
+    if (rawBody === null) {
+      return json14({
+        success: false,
+        message: "Request body is too large."
+      }, 413);
+    }
+    body = JSON.parse(rawBody);
+  } catch {
+    return json14({
+      success: false,
+      message: "Invalid JSON request body."
+    }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json14({
+      success: false,
+      message: "Invalid review data."
+    }, 400);
+  }
+  const submissionId = body.submission_id;
+  const score = body.score;
+  const status = body.status;
+  const feedback = body.feedback;
+  const reason = body.reason;
+  if (typeof submissionId !== "string" || submissionId.length < 1 || submissionId.length > 150 || !/^[A-Za-z0-9_-]+$/.test(submissionId)) {
+    return json14({
+      success: false,
+      message: "Invalid submission identifier."
+    }, 400);
+  }
+  if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 100) {
+    return json14({
+      success: false,
+      message: "Score must be a number between 0 and 100."
+    }, 400);
+  }
+  if (!VALID_STATUSES.includes(status)) {
+    return json14({
+      success: false,
+      message: "Invalid review status."
+    }, 400);
+  }
+  if (typeof feedback !== "string" || feedback.length > 5e3) {
+    return json14({
+      success: false,
+      message: "Feedback must be text and cannot exceed 5,000 characters."
+    }, 400);
+  }
+  if (typeof reason !== "string" || reason.trim().length < 10 || reason.trim().length > 1e3) {
+    return json14({
+      success: false,
+      message: "A revision reason of 10 to 1,000 characters is required."
+    }, 400);
+  }
+  const cleanFeedback = feedback.trim();
+  const cleanReason = reason.trim();
+  try {
+    const db = env.REGISTRATIONS;
+    const current = await db.prepare(`
+      SELECT
+        id,
+        score,
+        status,
+        feedback,
+        review_revision
+      FROM competition_project_submissions
+      WHERE id = ?
+      LIMIT 1
+    `).bind(submissionId).first();
+    if (!current) {
+      return json14({
+        success: false,
+        message: "Project submission not found."
+      }, 404);
+    }
+    const reviewId = crypto.randomUUID();
+    const results = await db.batch([
+      db.prepare(`
+        INSERT INTO competition_project_submission_reviews (
+          id,
+          submission_id,
+          reviewer_email,
+          previous_score,
+          new_score,
+          previous_status,
+          new_status,
+          previous_feedback,
+          new_feedback,
+          reason,
+          created_at
+        )
+        SELECT
+          ?,
+          ?,
+          ?,
+          s.score,
+          ?,
+          s.status,
+          ?,
+          s.feedback,
+          ?,
+          ?,
+          unixepoch()
+        FROM competition_project_submissions s
+        WHERE
+          s.id = ?
+          AND s.review_revision = ?
+          AND s.score IS ?
+          AND s.status = ?
+          AND s.feedback IS ?
+      `).bind(
+        reviewId,
+        submissionId,
+        reviewerEmail,
+        score,
+        status,
+        cleanFeedback,
+        cleanReason,
+        submissionId,
+        current.review_revision,
+        current.score,
+        current.status,
+        current.feedback
+      ),
+      db.prepare(`
+        UPDATE competition_project_submissions
+        SET
+          review_revision = review_revision + 1,
+          score = ?,
+          status = ?,
+          feedback = ?,
+          reviewed_at = unixepoch()
+        WHERE
+          id = ?
+          AND review_revision = ?
+          AND score IS ?
+          AND status = ?
+          AND feedback IS ?
+      `).bind(
+        score,
+        status,
+        cleanFeedback,
+        submissionId,
+        current.review_revision,
+        current.score,
+        current.status,
+        current.feedback
+      )
+    ]);
+    const auditChanges = Number(results[0]?.meta?.changes || 0);
+    const submissionChanges = Number(results[1]?.meta?.changes || 0);
+    if (auditChanges !== 1 || submissionChanges !== 1) {
+      return json14({
+        success: false,
+        message: "The submission changed during review. Reload it before trying again."
+      }, 409);
+    }
+    return json14({
+      success: true,
+      message: "Project review saved successfully.",
+      review: {
+        id: reviewId,
+        submission_id: submissionId,
+        reviewer_email: reviewerEmail,
+        score,
+        status,
+        feedback: cleanFeedback
+      }
+    });
+  } catch (error) {
+    console.error("Admin project review failed:", error);
+    return json14({
+      success: false,
+      message: "Unable to save the project review."
+    }, 503);
+  }
+}
+__name(onRequestPost10, "onRequestPost");
+async function onRequestGet10({ request, env, data }) {
+  if (!data?.admin?.email) {
+    return json14({
+      success: false,
+      message: "Administrator authentication required."
+    }, 401);
+  }
+  if (!env.REGISTRATIONS) {
+    return json14({
+      success: false,
+      message: "The review service is unavailable."
+    }, 503);
+  }
+  const submissionId = new URL(request.url).searchParams.get("submission_id");
+  if (!submissionId || submissionId.length > 150 || !/^[A-Za-z0-9_-]+$/.test(submissionId)) {
+    return json14({
+      success: false,
+      message: "A valid submission identifier is required."
+    }, 400);
+  }
+  try {
+    const result = await env.REGISTRATIONS.prepare(`
+      SELECT
+        id,
+        submission_id,
+        reviewer_email,
+        previous_score,
+        new_score,
+        previous_status,
+        new_status,
+        previous_feedback,
+        new_feedback,
+        reason,
+        created_at
+      FROM competition_project_submission_reviews
+      WHERE submission_id = ?
+      ORDER BY created_at DESC, id DESC
+    `).bind(submissionId).all();
+    return json14({
+      success: true,
+      reviews: result.results || []
+    });
+  } catch (error) {
+    console.error("Admin review history retrieval failed:", error);
+    return json14({
+      success: false,
+      message: "Unable to load review history."
+    }, 503);
+  }
+}
+__name(onRequestGet10, "onRequestGet");
+
+// api/admin/submissions.js
+function json15(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json15, "json");
+async function onRequestGet11({ request, env, data }) {
+  if (!data?.admin?.email) {
+    return json15({
+      success: false,
+      message: "Administrator authentication required."
+    }, 401);
+  }
+  if (!env.REGISTRATIONS) {
+    return json15({
+      success: false,
+      message: "The submission review service is unavailable."
+    }, 503);
+  }
+  const params = new URL(request.url).searchParams;
+  const requestedLimit = Number(params.get("limit") || 50);
+  const requestedOffset = Number(params.get("offset") || 0);
+  if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 100 || !Number.isInteger(requestedOffset) || requestedOffset < 0 || requestedOffset > 1e5) {
+    return json15({
+      success: false,
+      message: "Invalid pagination parameters."
+    }, 400);
+  }
+  const status = params.get("status");
+  const competitionId = params.get("competition_id");
+  const validStatuses = [
+    "submitted",
+    "reviewing",
+    "shortlisted",
+    "winner",
+    "not_selected",
+    "requires_revision"
+  ];
+  if (status && !validStatuses.includes(status)) {
+    return json15({
+      success: false,
+      message: "Invalid submission status."
+    }, 400);
+  }
+  if (competitionId && (competitionId.length > 150 || !/^[A-Za-z0-9_-]+$/.test(competitionId))) {
+    return json15({
+      success: false,
+      message: "Invalid competition identifier."
+    }, 400);
+  }
+  const conditions = [];
+  const bindings = [];
+  if (status) {
+    conditions.push("s.status = ?");
+    bindings.push(status);
+  }
+  if (competitionId) {
+    conditions.push("s.competition_id = ?");
+    bindings.push(competitionId);
+  }
+  const whereClause = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+  const statsConditions = [];
+  const statsBindings = [];
+  if (competitionId) {
+    statsConditions.push("competition_id = ?");
+    statsBindings.push(competitionId);
+  }
+  const statsWhereClause = statsConditions.length ? `WHERE ${statsConditions.join(" AND ")}` : "";
+  try {
+    const db = env.REGISTRATIONS;
+    const countResult = await db.prepare(`
+      SELECT COUNT(*) AS total
+      FROM competition_project_submissions s
+      ${whereClause}
+    `).bind(...bindings).first();
+    const total = Number(countResult?.total || 0);
+    const statsResult = await db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(
+          CASE
+            WHEN status IN ('submitted', 'reviewing') THEN 1
+            ELSE 0
+          END
+        ), 0) AS awaiting_review,
+        COALESCE(SUM(
+          CASE WHEN status = 'shortlisted' THEN 1 ELSE 0 END
+        ), 0) AS shortlisted,
+        COALESCE(SUM(
+          CASE WHEN status = 'winner' THEN 1 ELSE 0 END
+        ), 0) AS winners,
+        COALESCE(SUM(
+          CASE WHEN reviewed_at IS NOT NULL THEN 1 ELSE 0 END
+        ), 0) AS reviewed
+      FROM competition_project_submissions
+      ${statsWhereClause}
+    `).bind(...statsBindings).first();
+    const competitionsResult = await db.prepare(`
+      SELECT
+        id,
+        title,
+        slug,
+        status
+      FROM competitions
+      ORDER BY starts_at DESC, title ASC
+    `).all();
+    const result = await db.prepare(`
+      SELECT
+        s.id,
+        s.competition_id,
+        s.participant_id,
+        s.participant_name,
+        s.participant_email,
+        s.repository_url,
+        s.repository_owner,
+        s.repository_name,
+        s.status,
+        s.score,
+        s.feedback,
+        s.submitted_at,
+        s.reviewed_at,
+        s.ownership_confirmed,
+        s.public_repository_confirmed,
+        s.declaration_version,
+        s.declarations_accepted_at,
+
+        c.title AS competition_title,
+        c.slug AS competition_slug,
+        c.status AS competition_status,
+
+        (
+          SELECT COUNT(*)
+          FROM competition_project_submission_reviews r
+          WHERE r.submission_id = s.id
+        ) AS review_count
+
+      FROM competition_project_submissions s
+
+      INNER JOIN competitions c
+        ON c.id = s.competition_id
+
+      ${whereClause}
+
+      ORDER BY s.submitted_at DESC, s.id ASC
+
+      LIMIT ?
+      OFFSET ?
+    `).bind(
+      ...bindings,
+      requestedLimit,
+      requestedOffset
+    ).all();
+    const stats = {
+      total: Number(statsResult?.total || 0),
+      awaiting_review: Number(statsResult?.awaiting_review || 0),
+      shortlisted: Number(statsResult?.shortlisted || 0),
+      winners: Number(statsResult?.winners || 0),
+      reviewed: Number(statsResult?.reviewed || 0)
+    };
+    return json15({
+      success: true,
+      total,
+      stats,
+      competitions: competitionsResult.results || [],
+      pagination: {
+        total,
+        limit: requestedLimit,
+        offset: requestedOffset,
+        has_more: requestedOffset + (result.results?.length || 0) < total
+      },
+      submissions: result.results || []
+    });
+  } catch (error) {
+    console.error("Admin submission listing failed:", error);
+    return json15({
+      success: false,
+      message: "Unable to load project submissions."
+    }, 503);
+  }
+}
+__name(onRequestGet11, "onRequestGet");
+
+// api/competitions/register.js
+var MAX_BODY_BYTES2 = 12 * 1024;
+function json16(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json16, "json");
+function cleanText8(value, maxLength) {
+  return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+}
+__name(cleanText8, "cleanText");
+async function readJsonBody2(request) {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const declaredLength = Number(contentLength);
+    if (!Number.isSafeInteger(declaredLength) || declaredLength < 0 || declaredLength > MAX_BODY_BYTES2) {
+      return { error: "too_large" };
+    }
+  }
+  if (!request.body) {
+    return { error: "invalid" };
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_BODY_BYTES2) {
+        try {
+          await reader.cancel();
+        } catch {
+        }
+        return { error: "too_large" };
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const body = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    );
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return { error: "invalid" };
+    }
+    return { body };
+  } catch {
+    return { error: "invalid" };
+  } finally {
+    reader.releaseLock();
+  }
+}
+__name(readJsonBody2, "readJsonBody");
+function escapeHtml3(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[character]);
+}
+__name(escapeHtml3, "escapeHtml");
+async function hashCode(secret, participantId, code) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`${participantId}:${code}`)
+  );
+  return Array.from(new Uint8Array(signature)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hashCode, "hashCode");
+async function sendVerificationEmail2(env, email, name, competition, code) {
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${env.RESEND_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      from: env.RESEND_FROM_EMAIL,
+      to: [email],
+      subject: `Verify your registration for ${competition}`,
+      text: `Hello ${name},
+
+Your verification code for ${competition} is: ${code}
+
+This code expires in 10 minutes. If you did not request this, please ignore this email.
+
+Celerity Networks`,
+      html: `
+        <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#172b4d">
+          <h2>Email verification</h2>
+          <p>Hello ${escapeHtml3(name)},</p>
+          <p>Use the code below to verify your competition registration:</p>
+          <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:18px;background:#f0f6ff;text-align:center;border-radius:8px">
+            ${code}
+          </div>
+          <p>This code expires in <strong>10 minutes</strong>.</p>
+          <p>If you did not request this, you can ignore this email.</p>
+          <p>Celerity Networks</p>
+        </div>
+      `
+    })
+  });
+  if (!response.ok) {
+    const errorText = await response.text();
+    console.error("Resend delivery failed:", response.status, errorText.slice(0, 500));
+    throw new Error("Verification email could not be sent.");
+  }
+}
+__name(sendVerificationEmail2, "sendVerificationEmail");
+async function onRequestPost11({ request, env }) {
+  if (!env.REGISTRATIONS || !env.RESEND_API_KEY || !env.RESEND_FROM_EMAIL || !env.VERIFICATION_SECRET) {
+    return json16({
+      error: "Registration service is temporarily unavailable."
+    }, 503);
+  }
+  if (!request.headers.get("content-type")?.includes("application/json")) {
+    return json16({
+      error: "Please submit a valid registration form."
+    }, 415);
+  }
+  const parsed = await readJsonBody2(request);
+  if (parsed.error === "too_large") {
+    return json16({ error: "Request is too large." }, 413);
+  }
+  if (parsed.error || !parsed.body) {
+    return json16({ error: "Invalid request data." }, 400);
+  }
+  const body = parsed.body;
+  if (cleanText8(body.website, 200)) {
+    return json16({ ok: true, message: "Registration received." });
+  }
+  const slug = cleanText8(body.slug, 120);
+  const fullName = cleanText8(body.full_name, 120);
+  const email = cleanText8(body.email, 254).toLowerCase();
+  const phone = cleanText8(body.phone, 30);
+  const organization = cleanText8(body.organization, 160) || null;
+  if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+    return json16({
+      error: "Please select a valid competition."
+    }, 400);
+  }
+  if (fullName.length < 2) {
+    return json16({ error: "Please enter your full name." }, 400);
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return json16({ error: "Please enter a valid email address." }, 400);
+  }
+  if (phone.length < 7 || !/[0-9]/.test(phone)) {
+    return json16({ error: "Please enter a valid phone number." }, 400);
+  }
+  try {
+    const allowed = await enforceCompetitionRateLimit(request, env);
+    if (!allowed) {
+      return json16({
+        error: "Too many registration requests. Please try again later."
+      }, 429);
+    }
+    const competition = await env.REGISTRATIONS.prepare(`
+      SELECT id, title, status, starts_at, ends_at, registration_opens_at, registration_closes_at
+      FROM competitions
+      WHERE slug = ?
+      LIMIT 1
+    `).bind(slug).first();
+    if (!competition || !["upcoming", "active"].includes(competition.status)) {
+      return json16({
+        error: "This competition is not open for registration."
+      }, 404);
+    }
+    const now = Math.floor(Date.now() / 1e3);
+    if (competition.registration_opens_at != null && now < competition.registration_opens_at) {
+      return json16({
+        error: "Registration has not opened yet."
+      }, 403);
+    }
+    if (competition.ends_at != null && now > competition.ends_at) {
+      return json16({ error: "Registration for this competition has closed." }, 403);
+    }
+    if (competition.registration_closes_at != null && now > competition.registration_closes_at) {
+      return json16({
+        error: "Registration for this competition has closed."
+      }, 403);
+    }
+    let participant = await env.REGISTRATIONS.prepare(`
+      SELECT id, verified_at
+      FROM competition_participants
+      WHERE competition_id = ?
+        AND email = ? COLLATE NOCASE
+      LIMIT 1
+    `).bind(competition.id, email).first();
+    if (participant?.verified_at) {
+      return json16({
+        error: "This email is already verified for the competition."
+      }, 409);
+    }
+    if (participant) {
+      const sendCount = await env.REGISTRATIONS.prepare(`
+        SELECT COUNT(*) AS total
+        FROM competition_email_verifications
+        WHERE participant_id = ? AND created_at >= ?
+      `).bind(participant.id, now - 3600).first();
+      if (sendCount.total >= 5) {
+        return json16({
+          error: "You have reached the verification email limit. Please try again later."
+        }, 429);
+      }
+      const latest = await env.REGISTRATIONS.prepare(`
+        SELECT last_sent_at
+        FROM competition_email_verifications
+        WHERE participant_id = ?
+        ORDER BY last_sent_at DESC, created_at DESC
+        LIMIT 1
+      `).bind(participant.id).first();
+      if (latest && now - latest.last_sent_at < 60) {
+        return json16({
+          error: "Please wait before requesting another verification code."
+        }, 429);
+      }
+    } else {
+      const participantId = crypto.randomUUID();
+      const participantInsert = await env.REGISTRATIONS.prepare(`
+        INSERT INTO competition_participants (
+          id, competition_id, full_name, email, phone, organization
+        )
+        SELECT ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (
+          SELECT 1
+          FROM competitions
+          WHERE id = ?
+            AND status IN ('upcoming', 'active')
+        )
+      `).bind(
+        participantId,
+        competition.id,
+        fullName,
+        email,
+        phone,
+        organization,
+        competition.id
+      ).run();
+      if (participantInsert.meta?.changes !== 1) {
+        return json16({
+          error: "This competition is no longer open for registration."
+        }, 409);
+      }
+      participant = {
+        id: participantId,
+        verified_at: null
+      };
+    }
+    const code = String(
+      crypto.getRandomValues(new Uint32Array(1))[0] % 1e6
+    ).padStart(6, "0");
+    const codeHash = await hashCode(
+      env.VERIFICATION_SECRET,
+      participant.id,
+      code
+    );
+    const verificationId = crypto.randomUUID();
+    await env.REGISTRATIONS.prepare(`
+      INSERT INTO competition_email_verifications (
+        id, participant_id, code_hash, expires_at, attempts, last_sent_at
+      )
+      VALUES (?, ?, ?, ?, 0, ?)
+    `).bind(
+      verificationId,
+      participant.id,
+      codeHash,
+      now + 600,
+      now
+    ).run();
+    try {
+      await sendVerificationEmail2(
+        env,
+        email,
+        fullName,
+        competition.title,
+        code
+      );
+    } catch {
+      await env.REGISTRATIONS.prepare(`
+        UPDATE competition_email_verifications
+        SET consumed_at = ?
+        WHERE id = ?
+      `).bind(now, verificationId).run();
+      return json16({
+        error: "We could not send your verification email. Please try again shortly."
+      }, 502);
+    }
+    await env.REGISTRATIONS.prepare(`
+      UPDATE competition_email_verifications
+      SET consumed_at = ?
+      WHERE participant_id = ?
+        AND id != ?
+        AND consumed_at IS NULL
+    `).bind(now, participant.id, verificationId).run();
+    return json16({
+      ok: true,
+      verification_required: true,
+      message: "A six-digit verification code has been sent to your email address.",
+      competition: competition.title
+    }, 202);
+  } catch (error) {
+    if (String(error?.message || "").includes("UNIQUE constraint failed")) {
+      return json16({
+        error: "This email is already registered for the competition."
+      }, 409);
+    }
+    console.error("Competition registration failed:", error);
+    return json16({
+      error: "Unable to complete registration at this time."
+    }, 503);
+  }
+}
+__name(onRequestPost11, "onRequestPost");
+
+// api/competitions.js
+function json17(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json17, "json");
+async function onRequestGet12({ request, env }) {
+  if (!env.REGISTRATIONS) {
+    return json17({ error: "Competition service is temporarily unavailable." }, 503);
+  }
+  const url = new URL(request.url);
+  const status = (url.searchParams.get("status") || "").trim();
+  const industry = (url.searchParams.get("industry") || "").trim().slice(0, 80);
+  if (status && !["upcoming", "active", "completed"].includes(status)) {
+    return json17({ error: "Invalid competition status." }, 400);
+  }
+  const conditions = ["c.status IN ('upcoming', 'active', 'completed')"];
+  const bindings = [];
+  if (status) {
+    conditions.push(`(CASE WHEN c.status IN ('upcoming', 'active') THEN CASE WHEN c.ends_at < unixepoch() THEN 'completed' WHEN c.starts_at <= unixepoch() THEN 'active' ELSE 'upcoming' END ELSE c.status END) = ?`);
+    bindings.push(status);
+  }
+  if (industry) {
+    conditions.push("i.slug = ?");
+    bindings.push(industry);
+  }
+  try {
+    const result = await env.REGISTRATIONS.prepare(`
+      SELECT
+        c.id,
+        c.title,
+        c.slug,
+        c.description,
+        c.industry_id,
+        i.name AS industry_name,
+        i.slug AS industry_slug,
+        c.difficulty,
+        c.instructions,
+        c.dataset_file_name,
+        c.dataset_file_format,
+        c.dataset_file_size_bytes,
+        c.thumbnail_key,
+        c.record_count,
+        c.registration_opens_at,
+        c.registration_closes_at,
+        c.starts_at,
+        c.ends_at,
+        c.updated_at,
+        CASE WHEN c.status IN ('upcoming', 'active') THEN CASE WHEN c.ends_at < unixepoch() THEN 'completed' WHEN c.starts_at <= unixepoch() THEN 'active' ELSE 'upcoming' END ELSE c.status END AS status
+      FROM competitions c
+      LEFT JOIN industries i ON i.id = c.industry_id
+      WHERE ${conditions.join(" AND ")}
+      ORDER BY
+        CASE WHEN c.status IN ('upcoming', 'active') AND c.starts_at <= unixepoch() AND c.ends_at >= unixepoch() THEN 0
+             WHEN c.status IN ('upcoming', 'active') AND c.starts_at > unixepoch() THEN 1 ELSE 2 END,
+        c.starts_at DESC
+      LIMIT 50
+    `).bind(...bindings).all();
+    const competitions = (result.results || []).map((item) => {
+      const { thumbnail_key, ...publicItem } = item;
+      return { ...publicItem, thumbnail_url: thumbnail_key ? `/api/competitions/${encodeURIComponent(item.slug)}/thumbnail?v=${Number(item.updated_at || 0)}` : null };
+    });
+    return json17({ ok: true, competitions });
+  } catch (error) {
+    console.error("Competition listing failed:", error);
+    return json17({ error: "Unable to load competitions at this time." }, 503);
+  }
+}
+__name(onRequestGet12, "onRequestGet");
+
+// api/datasets.js
+function json18(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json18, "json");
+function parseJson(value) {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+__name(parseJson, "parseJson");
+async function onRequestGet13({ request, env }) {
+  if (!env.REGISTRATIONS) {
+    return json18({ error: "Dataset service is temporarily unavailable." }, 503);
+  }
+  const url = new URL(request.url);
+  const industry = (url.searchParams.get("industry") || "").trim().slice(0, 80);
+  const difficulty = (url.searchParams.get("difficulty") || "").trim();
+  const search = (url.searchParams.get("q") || "").trim().slice(0, 100);
+  const page = Math.max(1, Math.min(1e4, Number.parseInt(url.searchParams.get("page") || "1", 10) || 1));
+  const limit = Math.max(1, Math.min(30, Number.parseInt(url.searchParams.get("limit") || "12", 10) || 12));
+  const offset = (page - 1) * limit;
+  if (difficulty && !["Beginner", "Intermediate", "Professional"].includes(difficulty)) {
+    return json18({ error: "Invalid difficulty filter." }, 400);
+  }
+  const conditions = ["d.status = 'published'"];
+  const bindings = [];
+  if (industry) {
+    conditions.push("i.slug = ?");
+    bindings.push(industry);
+  }
+  if (difficulty) {
+    conditions.push("d.difficulty = ?");
+    bindings.push(difficulty);
+  }
+  if (search) {
+    conditions.push("(d.title LIKE ? OR d.description LIKE ?)");
+    bindings.push(`%${search}%`, `%${search}%`);
+  }
+  const where = conditions.join(" AND ");
+  try {
+    const countResult = await env.REGISTRATIONS.prepare(`
+      SELECT COUNT(*) AS total
+      FROM datasets d
+      JOIN industries i ON i.id = d.industry_id
+      WHERE ${where}
+    `).bind(...bindings).first();
+    const result = await env.REGISTRATIONS.prepare(`
+      SELECT
+        d.id,
+        d.title,
+        d.slug,
+        d.description,
+        d.difficulty,
+        d.file_name,
+        d.file_format,
+        d.file_size_bytes,
+        d.thumbnail_key,
+        d.record_count,
+        d.column_count,
+        d.learning_objectives,
+        d.tags,
+        d.download_count,
+        d.published_at,
+        d.updated_at,
+        i.name AS industry_name,
+        i.slug AS industry_slug
+      FROM datasets d
+      JOIN industries i ON i.id = d.industry_id
+      WHERE ${where}
+      ORDER BY d.published_at DESC, d.created_at DESC
+      LIMIT ? OFFSET ?
+    `).bind(...bindings, limit, offset).all();
+    const datasets = (result.results || []).map((item) => {
+      const { thumbnail_key, ...publicItem } = item;
+      return {
+        ...publicItem,
+        learning_objectives: parseJson(item.learning_objectives),
+        tags: parseJson(item.tags),
+        thumbnail_url: thumbnail_key ? `/api/datasets/${encodeURIComponent(item.slug)}/thumbnail?v=${Number(item.updated_at || item.published_at || 0)}` : null
+      };
+    });
+    const total = countResult?.total || 0;
+    return json18({
+      ok: true,
+      datasets,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit)
+      }
+    });
+  } catch (error) {
+    console.error("Dataset listing failed:", error);
+    return json18({ error: "Unable to load datasets at this time." }, 503);
+  }
+}
+__name(onRequestGet13, "onRequestGet");
+
+// api/industries.js
+function json19(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json19, "json");
+async function onRequestGet14({ env }) {
+  if (!env.REGISTRATIONS) {
+    return json19({ error: "Industry service is temporarily unavailable." }, 503);
+  }
+  try {
+    const result = await env.REGISTRATIONS.prepare(`
+      SELECT id, name, slug, description
+      FROM industries
+      ORDER BY name ASC
+    `).all();
+    return json19({ ok: true, industries: result.results || [] });
+  } catch (error) {
+    console.error("Industry listing failed:", error);
+    return json19({ error: "Unable to load industries at this time." }, 503);
+  }
+}
+__name(onRequestGet14, "onRequestGet");
+
+// api/register.js
+var ALLOWED_COURSES = /* @__PURE__ */ new Set([
+  "Data Analysis",
+  "Web Development",
+  "Digital Skills",
+  "Cybersecurity",
+  "Digital Marketing",
+  "UI/UX & Graphic Design"
+]);
+var ALLOWED_MODES = /* @__PURE__ */ new Set(["Virtual", "Onsite"]);
+function json20(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+__name(json20, "json");
+function clean(value, max) {
+  return typeof value === "string" ? value.trim().replace(/[\u0000-\u001F\u007F]/g, "").slice(0, max) : "";
+}
+__name(clean, "clean");
+async function sha256(value) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value)
+  );
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+__name(sha256, "sha256");
+async function onRequestPost12({ request, env }) {
+  if (!env.REGISTRATIONS) {
+    console.error("Registration D1 binding is missing.");
+    return json20({
+      error: "Registration service is temporarily unavailable. Please try again later."
+    }, 503);
+  }
+  const origin = request.headers.get("Origin");
+  if (origin) {
+    try {
+      if (new URL(origin).host !== new URL(request.url).host) {
+        return json20({ error: "Invalid request origin." }, 403);
+      }
+    } catch {
+      return json20({ error: "Invalid request origin." }, 403);
+    }
+  }
+  const contentType3 = (request.headers.get("Content-Type") || "").split(";", 1)[0].trim().toLowerCase();
+  if (contentType3 !== "application/json") {
+    return json20({
+      error: "Please submit the registration form using the website."
+    }, 415);
+  }
+  const contentLengthHeader = request.headers.get("Content-Length");
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader);
+    if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
+      return json20({ error: "Invalid request size." }, 400);
+    }
+    if (contentLength > 12e3) {
+      return json20({ error: "The submitted form is too large." }, 413);
+    }
+  }
+  let input;
+  try {
+    const reader = request.body?.getReader();
+    if (!reader) {
+      return json20({ error: "Please check the form and try again." }, 400);
+    }
+    const chunks = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > 12e3) {
+        try {
+          await reader.cancel();
+        } catch {
+        }
+        return json20({ error: "The submitted form is too large." }, 413);
+      }
+      chunks.push(value);
+    }
+    const bodyBytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bodyBytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const bodyText = new TextDecoder("utf-8", {
+      fatal: true
+    }).decode(bodyBytes);
+    input = JSON.parse(bodyText);
+  } catch {
+    return json20({ error: "Please check the form and try again." }, 400);
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return json20({ error: "Invalid form submission." }, 400);
+  }
+  if (clean(input.website, 200)) {
+    return json20({ ok: true });
+  }
+  const fullName = clean(input.fullName, 100);
+  const email = clean(input.email, 254).toLowerCase();
+  const phone = clean(input.phone, 30);
+  const course = clean(input.course, 80);
+  const mode = clean(input.mode, 20);
+  const education = clean(input.education, 160);
+  if (fullName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || phone.replace(/\D/g, "").length < 7 || !ALLOWED_COURSES.has(course) || !ALLOWED_MODES.has(mode)) {
+    return json20({
+      error: "Please provide a valid name, email, phone number, course and training mode."
+    }, 400);
+  }
+  try {
+    const salt = env.RATE_LIMIT_SALT;
+    if (typeof salt !== "string" || salt.length < 32) {
+      console.error("Registration rate-limit configuration is invalid.");
+      return json20({
+        error: "Registration service is temporarily unavailable. Please try again later."
+      }, 503);
+    }
+    const ip = (request.headers.get("CF-Connecting-IP") || "").trim();
+    if (!ip || ip.length > 100 || /\s/.test(ip)) {
+      console.warn("Registration request has no valid client IP address.");
+      return json20({
+        error: "Registration service is temporarily unavailable. Please try again later."
+      }, 503);
+    }
+    const ipHash = await sha256(`${salt}:${ip}`);
+    const now2 = Math.floor(Date.now() / 1e3);
+    await env.REGISTRATIONS.prepare("DELETE FROM registration_rate_limits WHERE created_at < ?").bind(now2 - 3600).run();
+    const rateLimitResult = await env.REGISTRATIONS.prepare(`
+        INSERT INTO registration_rate_limits (ip_hash, created_at)
+        SELECT ?, ?
+        WHERE (
+          SELECT COUNT(*)
+          FROM registration_rate_limits
+          WHERE ip_hash = ? AND created_at > ?
+        ) < 5
+      `).bind(ipHash, now2, ipHash, now2 - 3600).run();
+    if ((rateLimitResult?.meta?.changes ?? 0) === 0) {
+      return json20({
+        error: "Too many attempts. Please wait and try again, or contact us on WhatsApp."
+      }, 429);
+    }
+  } catch (error) {
+    console.error("Registration rate limiting failed:", error);
+    return json20({
+      error: "Registration service is temporarily unavailable. Please try again later."
+    }, 503);
+  }
+  const registrationId = crypto.randomUUID();
+  const now = Math.floor(Date.now() / 1e3);
+  try {
+    await env.REGISTRATIONS.prepare(`
+      INSERT INTO student_registrations
+        (id, full_name, email, phone, course, training_mode, education, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?)
+    `).bind(
+      registrationId,
+      fullName,
+      email,
+      phone,
+      course,
+      mode,
+      education || null,
+      now
+    ).run();
+  } catch (error) {
+    console.error("Registration database insert failed:", error);
+    return json20({
+      error: "We could not save your registration. Please try again later or contact us on WhatsApp."
+    }, 503);
+  }
+  return json20({
+    ok: true,
+    registrationId,
+    message: "Your registration has been received successfully. Our team will contact you about schedules and next steps."
+  }, 201);
+}
+__name(onRequestPost12, "onRequestPost");
+
+// api/admin/_middleware.js
+var jwksCache = /* @__PURE__ */ new Map();
+var jwksRequests = /* @__PURE__ */ new Map();
+var JWKS_CACHE_MS = 5 * 60 * 1e3;
+var CLOCK_SKEW_SECONDS = 60;
+var MAX_TOKEN_LENGTH = 16384;
+function errorResponse(status, message) {
+  return new Response(JSON.stringify({
+    success: false,
+    message
+  }), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+__name(errorResponse, "errorResponse");
+function normalizeTeamDomain(value) {
+  const raw = String(value || "").trim();
+  let url;
+  try {
+    url = new URL(
+      raw.startsWith("https://") ? raw : `https://${raw}`
+    );
+  } catch {
+    throw new Error("INVALID_CONFIGURATION");
+  }
+  if (url.protocol !== "https:" || !url.hostname.endsWith(".cloudflareaccess.com") || url.username || url.password || url.pathname !== "/" || url.search || url.hash || url.port) {
+    throw new Error("INVALID_CONFIGURATION");
+  }
+  return url.origin;
+}
+__name(normalizeTeamDomain, "normalizeTeamDomain");
+function decodeBase64Url(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new Error("INVALID_TOKEN");
+  }
+  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+  let binary;
+  try {
+    binary = atob(padded);
+  } catch {
+    throw new Error("INVALID_TOKEN");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+__name(decodeBase64Url, "decodeBase64Url");
+function decodeJsonSegment(segment) {
+  try {
+    const bytes = decodeBase64Url(segment);
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw new Error("INVALID_TOKEN");
+  }
+}
+__name(decodeJsonSegment, "decodeJsonSegment");
+async function getJwks(url, forceRefresh = false) {
+  const now = Date.now();
+  const cached = jwksCache.get(url);
+  if (!forceRefresh && cached && now - cached.cachedAt < JWKS_CACHE_MS) {
+    return cached.keys;
+  }
+  if (!forceRefresh && jwksRequests.has(url)) {
+    return jwksRequests.get(url);
+  }
+  const request = (async () => {
+    try {
+      const response = await fetch(url, {
+        method: "GET",
+        headers: {
+          "Accept": "application/json"
+        }
+      });
+      if (!response.ok) {
+        throw new Error("JWKS_UNAVAILABLE");
+      }
+      const data = await response.json();
+      if (!data || !Array.isArray(data.keys) || data.keys.length === 0) {
+        throw new Error("JWKS_UNAVAILABLE");
+      }
+      const keys = data.keys;
+      jwksCache.set(url, {
+        keys,
+        cachedAt: Date.now()
+      });
+      return keys;
+    } catch {
+      throw new Error("JWKS_UNAVAILABLE");
+    }
+  })();
+  jwksRequests.set(url, request);
+  try {
+    return await request;
+  } finally {
+    if (jwksRequests.get(url) === request) {
+      jwksRequests.delete(url);
+    }
+  }
+}
+__name(getJwks, "getJwks");
+async function verifyAccessToken(token, env) {
+  if (typeof token !== "string" || token.length === 0 || token.length > MAX_TOKEN_LENGTH) {
+    throw new Error("INVALID_TOKEN");
+  }
+  const teamDomain = normalizeTeamDomain(
+    env.CLOUDFLARE_ACCESS_TEAM_DOMAIN
+  );
+  const audiences = String(
+    env.CLOUDFLARE_ACCESS_AUD || ""
+  ).split(",").map((value) => value.trim()).filter(Boolean);
+  const adminEmail = String(
+    env.ADMIN_EMAIL || ""
+  ).trim().toLowerCase();
+  if (audiences.length === 0 || !adminEmail) {
+    throw new Error("INVALID_CONFIGURATION");
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw new Error("INVALID_TOKEN");
+  }
+  const header = decodeJsonSegment(parts[0]);
+  if (!header || header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
+    throw new Error("INVALID_TOKEN");
+  }
+  const jwksUrl = `${teamDomain}/cdn-cgi/access/certs`;
+  let keys = await getJwks(jwksUrl);
+  let jwk = keys.find((key) => key.kid === header.kid);
+  if (!jwk) {
+    keys = await getJwks(jwksUrl, true);
+    jwk = keys.find((key) => key.kid === header.kid);
+  }
+  if (!jwk || jwk.kty !== "RSA" || jwk.alg && jwk.alg !== "RS256" || jwk.use && jwk.use !== "sig" || Array.isArray(jwk.key_ops) && !jwk.key_ops.includes("verify")) {
+    throw new Error("INVALID_TOKEN");
+  }
+  let publicKey;
+  try {
+    publicKey = await crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        hash: "SHA-256"
+      },
+      false,
+      ["verify"]
+    );
+  } catch {
+    throw new Error("INVALID_TOKEN");
+  }
+  const signature = decodeBase64Url(parts[2]);
+  const signingInput = new TextEncoder().encode(
+    `${parts[0]}.${parts[1]}`
+  );
+  let signatureValid;
+  try {
+    signatureValid = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      publicKey,
+      signature,
+      signingInput
+    );
+  } catch {
+    throw new Error("INVALID_TOKEN");
+  }
+  if (!signatureValid) {
+    throw new Error("INVALID_TOKEN");
+  }
+  const payload = decodeJsonSegment(parts[1]);
+  const now = Math.floor(Date.now() / 1e3);
+  if (!payload || payload.iss !== teamDomain || !audiences.some(
+    (audience) => payload.aud === audience || Array.isArray(payload.aud) && payload.aud.includes(audience)
+  ) || typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= now - CLOCK_SKEW_SECONDS || Object.prototype.hasOwnProperty.call(payload, "nbf") && (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > now + CLOCK_SKEW_SECONDS) || typeof payload.email !== "string" || payload.email.trim().toLowerCase() !== adminEmail) {
+    throw new Error("INVALID_TOKEN");
+  }
+  return {
+    email: payload.email.trim().toLowerCase(),
+    subject: typeof payload.sub === "string" ? payload.sub : null
+  };
+}
+__name(verifyAccessToken, "verifyAccessToken");
+async function onRequest(context) {
+  const token = context.request.headers.get(
+    "cf-access-jwt-assertion"
+  );
+  if (!token) {
+    return errorResponse(
+      401,
+      "Administrator authentication required."
+    );
+  }
+  let admin;
+  try {
+    admin = await verifyAccessToken(
+      token,
+      context.env
+    );
+  } catch (error) {
+    if (error.message === "JWKS_UNAVAILABLE") {
+      return errorResponse(
+        503,
+        "Administrator authentication service temporarily unavailable."
+      );
+    }
+    if (error.message === "INVALID_CONFIGURATION") {
+      return errorResponse(
+        503,
+        "Administrator authentication is not configured correctly."
+      );
+    }
+    return errorResponse(
+      403,
+      "Administrator access denied."
+    );
+  }
+  context.data.admin = admin;
+  return context.next();
+}
+__name(onRequest, "onRequest");
+
+// ../.wrangler/tmp/pages-mtSCKz/functionsRoutes-0.8511531840752219.mjs
+var routes = [
+  {
+    routePath: "/api/competitions/participant/login/verify",
+    mountPath: "/api/competitions/participant/login",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost]
+  },
+  {
+    routePath: "/api/competitions/participant/login",
+    mountPath: "/api/competitions/participant",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost2]
+  },
+  {
+    routePath: "/api/competitions/participant/logout",
+    mountPath: "/api/competitions/participant",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost3]
+  },
+  {
+    routePath: "/api/competitions/participant/me",
+    mountPath: "/api/competitions/participant",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet]
+  },
+  {
+    routePath: "/api/competitions/participant/profile",
+    mountPath: "/api/competitions/participant",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost4]
+  },
+  {
+    routePath: "/api/competitions/participant/submit",
+    mountPath: "/api/competitions/participant",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost5]
+  },
+  {
+    routePath: "/api/competitions/verification/resend",
+    mountPath: "/api/competitions/verification",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost6]
+  },
+  {
+    routePath: "/api/competitions/verification/verify",
+    mountPath: "/api/competitions/verification",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost7]
+  },
+  {
+    routePath: "/api/competitions/:slug/dataset",
+    mountPath: "/api/competitions/:slug",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet2]
+  },
+  {
+    routePath: "/api/competitions/:slug/leaderboard",
+    mountPath: "/api/competitions/:slug",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet3]
+  },
+  {
+    routePath: "/api/competitions/:slug/thumbnail",
+    mountPath: "/api/competitions/:slug",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet4]
+  },
+  {
+    routePath: "/api/datasets/:slug/download",
+    mountPath: "/api/datasets/:slug",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet5]
+  },
+  {
+    routePath: "/api/datasets/:slug/thumbnail",
+    mountPath: "/api/datasets/:slug",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet6]
+  },
+  {
+    routePath: "/api/admin/competitions",
+    mountPath: "/api/admin",
+    method: "DELETE",
+    middlewares: [],
+    modules: [onRequestDelete]
+  },
+  {
+    routePath: "/api/admin/competitions",
+    mountPath: "/api/admin",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet7]
+  },
+  {
+    routePath: "/api/admin/competitions",
+    mountPath: "/api/admin",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost8]
+  },
+  {
+    routePath: "/api/admin/competitions",
+    mountPath: "/api/admin",
+    method: "PUT",
+    middlewares: [],
+    modules: [onRequestPut]
+  },
+  {
+    routePath: "/api/admin/datasets",
+    mountPath: "/api/admin",
+    method: "DELETE",
+    middlewares: [],
+    modules: [onRequestDelete2]
+  },
+  {
+    routePath: "/api/admin/datasets",
+    mountPath: "/api/admin",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet8]
+  },
+  {
+    routePath: "/api/admin/datasets",
+    mountPath: "/api/admin",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost9]
+  },
+  {
+    routePath: "/api/admin/datasets",
+    mountPath: "/api/admin",
+    method: "PUT",
+    middlewares: [],
+    modules: [onRequestPut2]
+  },
+  {
+    routePath: "/api/admin/me",
+    mountPath: "/api/admin",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet9]
+  },
+  {
+    routePath: "/api/admin/reviews",
+    mountPath: "/api/admin",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet10]
+  },
+  {
+    routePath: "/api/admin/reviews",
+    mountPath: "/api/admin",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost10]
+  },
+  {
+    routePath: "/api/admin/submissions",
+    mountPath: "/api/admin",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet11]
+  },
+  {
+    routePath: "/api/competitions/register",
+    mountPath: "/api/competitions",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost11]
+  },
+  {
+    routePath: "/api/competitions",
+    mountPath: "/api",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet12]
+  },
+  {
+    routePath: "/api/datasets",
+    mountPath: "/api",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet13]
+  },
+  {
+    routePath: "/api/industries",
+    mountPath: "/api",
+    method: "GET",
+    middlewares: [],
+    modules: [onRequestGet14]
+  },
+  {
+    routePath: "/api/register",
+    mountPath: "/api",
+    method: "POST",
+    middlewares: [],
+    modules: [onRequestPost12]
+  },
+  {
+    routePath: "/api/admin",
+    mountPath: "/api/admin",
+    method: "",
+    middlewares: [onRequest],
+    modules: []
+  }
+];
+
+// ../../../../AppData/Local/npm-cache/_npx/32026684e21afda6/node_modules/path-to-regexp/dist.es2015/index.js
+function lexer(str) {
+  var tokens = [];
+  var i = 0;
+  while (i < str.length) {
+    var char = str[i];
+    if (char === "*" || char === "+" || char === "?") {
+      tokens.push({ type: "MODIFIER", index: i, value: str[i++] });
+      continue;
+    }
+    if (char === "\\") {
+      tokens.push({ type: "ESCAPED_CHAR", index: i++, value: str[i++] });
+      continue;
+    }
+    if (char === "{") {
+      tokens.push({ type: "OPEN", index: i, value: str[i++] });
+      continue;
+    }
+    if (char === "}") {
+      tokens.push({ type: "CLOSE", index: i, value: str[i++] });
+      continue;
+    }
+    if (char === ":") {
+      var name = "";
+      var j = i + 1;
+      while (j < str.length) {
+        var code = str.charCodeAt(j);
+        if (
+          // `0-9`
+          code >= 48 && code <= 57 || // `A-Z`
+          code >= 65 && code <= 90 || // `a-z`
+          code >= 97 && code <= 122 || // `_`
+          code === 95
+        ) {
+          name += str[j++];
+          continue;
+        }
+        break;
+      }
+      if (!name)
+        throw new TypeError("Missing parameter name at ".concat(i));
+      tokens.push({ type: "NAME", index: i, value: name });
+      i = j;
+      continue;
+    }
+    if (char === "(") {
+      var count = 1;
+      var pattern = "";
+      var j = i + 1;
+      if (str[j] === "?") {
+        throw new TypeError('Pattern cannot start with "?" at '.concat(j));
+      }
+      while (j < str.length) {
+        if (str[j] === "\\") {
+          pattern += str[j++] + str[j++];
+          continue;
+        }
+        if (str[j] === ")") {
+          count--;
+          if (count === 0) {
+            j++;
+            break;
+          }
+        } else if (str[j] === "(") {
+          count++;
+          if (str[j + 1] !== "?") {
+            throw new TypeError("Capturing groups are not allowed at ".concat(j));
+          }
+        }
+        pattern += str[j++];
+      }
+      if (count)
+        throw new TypeError("Unbalanced pattern at ".concat(i));
+      if (!pattern)
+        throw new TypeError("Missing pattern at ".concat(i));
+      tokens.push({ type: "PATTERN", index: i, value: pattern });
+      i = j;
+      continue;
+    }
+    tokens.push({ type: "CHAR", index: i, value: str[i++] });
+  }
+  tokens.push({ type: "END", index: i, value: "" });
+  return tokens;
+}
+__name(lexer, "lexer");
+function parse(str, options) {
+  if (options === void 0) {
+    options = {};
+  }
+  var tokens = lexer(str);
+  var _a = options.prefixes, prefixes = _a === void 0 ? "./" : _a, _b = options.delimiter, delimiter = _b === void 0 ? "/#?" : _b;
+  var result = [];
+  var key = 0;
+  var i = 0;
+  var path = "";
+  var tryConsume = /* @__PURE__ */ __name(function(type) {
+    if (i < tokens.length && tokens[i].type === type)
+      return tokens[i++].value;
+  }, "tryConsume");
+  var mustConsume = /* @__PURE__ */ __name(function(type) {
+    var value2 = tryConsume(type);
+    if (value2 !== void 0)
+      return value2;
+    var _a2 = tokens[i], nextType = _a2.type, index = _a2.index;
+    throw new TypeError("Unexpected ".concat(nextType, " at ").concat(index, ", expected ").concat(type));
+  }, "mustConsume");
+  var consumeText = /* @__PURE__ */ __name(function() {
+    var result2 = "";
+    var value2;
+    while (value2 = tryConsume("CHAR") || tryConsume("ESCAPED_CHAR")) {
+      result2 += value2;
+    }
+    return result2;
+  }, "consumeText");
+  var isSafe = /* @__PURE__ */ __name(function(value2) {
+    for (var _i = 0, delimiter_1 = delimiter; _i < delimiter_1.length; _i++) {
+      var char2 = delimiter_1[_i];
+      if (value2.indexOf(char2) > -1)
+        return true;
+    }
+    return false;
+  }, "isSafe");
+  var safePattern = /* @__PURE__ */ __name(function(prefix2) {
+    var prev = result[result.length - 1];
+    var prevText = prefix2 || (prev && typeof prev === "string" ? prev : "");
+    if (prev && !prevText) {
+      throw new TypeError('Must have text between two parameters, missing text after "'.concat(prev.name, '"'));
+    }
+    if (!prevText || isSafe(prevText))
+      return "[^".concat(escapeString(delimiter), "]+?");
+    return "(?:(?!".concat(escapeString(prevText), ")[^").concat(escapeString(delimiter), "])+?");
+  }, "safePattern");
+  while (i < tokens.length) {
+    var char = tryConsume("CHAR");
+    var name = tryConsume("NAME");
+    var pattern = tryConsume("PATTERN");
+    if (name || pattern) {
+      var prefix = char || "";
+      if (prefixes.indexOf(prefix) === -1) {
+        path += prefix;
+        prefix = "";
+      }
+      if (path) {
+        result.push(path);
+        path = "";
+      }
+      result.push({
+        name: name || key++,
+        prefix,
+        suffix: "",
+        pattern: pattern || safePattern(prefix),
+        modifier: tryConsume("MODIFIER") || ""
+      });
+      continue;
+    }
+    var value = char || tryConsume("ESCAPED_CHAR");
+    if (value) {
+      path += value;
+      continue;
+    }
+    if (path) {
+      result.push(path);
+      path = "";
+    }
+    var open = tryConsume("OPEN");
+    if (open) {
+      var prefix = consumeText();
+      var name_1 = tryConsume("NAME") || "";
+      var pattern_1 = tryConsume("PATTERN") || "";
+      var suffix = consumeText();
+      mustConsume("CLOSE");
+      result.push({
+        name: name_1 || (pattern_1 ? key++ : ""),
+        pattern: name_1 && !pattern_1 ? safePattern(prefix) : pattern_1,
+        prefix,
+        suffix,
+        modifier: tryConsume("MODIFIER") || ""
+      });
+      continue;
+    }
+    mustConsume("END");
+  }
+  return result;
+}
+__name(parse, "parse");
+function match(str, options) {
+  var keys = [];
+  var re = pathToRegexp(str, keys, options);
+  return regexpToFunction(re, keys, options);
+}
+__name(match, "match");
+function regexpToFunction(re, keys, options) {
+  if (options === void 0) {
+    options = {};
+  }
+  var _a = options.decode, decode = _a === void 0 ? function(x) {
+    return x;
+  } : _a;
+  return function(pathname) {
+    var m = re.exec(pathname);
+    if (!m)
+      return false;
+    var path = m[0], index = m.index;
+    var params = /* @__PURE__ */ Object.create(null);
+    var _loop_1 = /* @__PURE__ */ __name(function(i2) {
+      if (m[i2] === void 0)
+        return "continue";
+      var key = keys[i2 - 1];
+      if (key.modifier === "*" || key.modifier === "+") {
+        params[key.name] = m[i2].split(key.prefix + key.suffix).map(function(value) {
+          return decode(value, key);
+        });
+      } else {
+        params[key.name] = decode(m[i2], key);
+      }
+    }, "_loop_1");
+    for (var i = 1; i < m.length; i++) {
+      _loop_1(i);
+    }
+    return { path, index, params };
+  };
+}
+__name(regexpToFunction, "regexpToFunction");
+function escapeString(str) {
+  return str.replace(/([.+*?=^!:${}()[\]|/\\])/g, "\\$1");
+}
+__name(escapeString, "escapeString");
+function flags(options) {
+  return options && options.sensitive ? "" : "i";
+}
+__name(flags, "flags");
+function regexpToRegexp(path, keys) {
+  if (!keys)
+    return path;
+  var groupsRegex = /\((?:\?<(.*?)>)?(?!\?)/g;
+  var index = 0;
+  var execResult = groupsRegex.exec(path.source);
+  while (execResult) {
+    keys.push({
+      // Use parenthesized substring match if available, index otherwise
+      name: execResult[1] || index++,
+      prefix: "",
+      suffix: "",
+      modifier: "",
+      pattern: ""
+    });
+    execResult = groupsRegex.exec(path.source);
+  }
+  return path;
+}
+__name(regexpToRegexp, "regexpToRegexp");
+function arrayToRegexp(paths, keys, options) {
+  var parts = paths.map(function(path) {
+    return pathToRegexp(path, keys, options).source;
+  });
+  return new RegExp("(?:".concat(parts.join("|"), ")"), flags(options));
+}
+__name(arrayToRegexp, "arrayToRegexp");
+function stringToRegexp(path, keys, options) {
+  return tokensToRegexp(parse(path, options), keys, options);
+}
+__name(stringToRegexp, "stringToRegexp");
+function tokensToRegexp(tokens, keys, options) {
+  if (options === void 0) {
+    options = {};
+  }
+  var _a = options.strict, strict = _a === void 0 ? false : _a, _b = options.start, start = _b === void 0 ? true : _b, _c = options.end, end = _c === void 0 ? true : _c, _d = options.encode, encode = _d === void 0 ? function(x) {
+    return x;
+  } : _d, _e = options.delimiter, delimiter = _e === void 0 ? "/#?" : _e, _f = options.endsWith, endsWith = _f === void 0 ? "" : _f;
+  var endsWithRe = "[".concat(escapeString(endsWith), "]|$");
+  var delimiterRe = "[".concat(escapeString(delimiter), "]");
+  var route = start ? "^" : "";
+  for (var _i = 0, tokens_1 = tokens; _i < tokens_1.length; _i++) {
+    var token = tokens_1[_i];
+    if (typeof token === "string") {
+      route += escapeString(encode(token));
+    } else {
+      var prefix = escapeString(encode(token.prefix));
+      var suffix = escapeString(encode(token.suffix));
+      if (token.pattern) {
+        if (keys)
+          keys.push(token);
+        if (prefix || suffix) {
+          if (token.modifier === "+" || token.modifier === "*") {
+            var mod = token.modifier === "*" ? "?" : "";
+            route += "(?:".concat(prefix, "((?:").concat(token.pattern, ")(?:").concat(suffix).concat(prefix, "(?:").concat(token.pattern, "))*)").concat(suffix, ")").concat(mod);
+          } else {
+            route += "(?:".concat(prefix, "(").concat(token.pattern, ")").concat(suffix, ")").concat(token.modifier);
+          }
+        } else {
+          if (token.modifier === "+" || token.modifier === "*") {
+            throw new TypeError('Can not repeat "'.concat(token.name, '" without a prefix and suffix'));
+          }
+          route += "(".concat(token.pattern, ")").concat(token.modifier);
+        }
+      } else {
+        route += "(?:".concat(prefix).concat(suffix, ")").concat(token.modifier);
+      }
+    }
+  }
+  if (end) {
+    if (!strict)
+      route += "".concat(delimiterRe, "?");
+    route += !options.endsWith ? "$" : "(?=".concat(endsWithRe, ")");
+  } else {
+    var endToken = tokens[tokens.length - 1];
+    var isEndDelimited = typeof endToken === "string" ? delimiterRe.indexOf(endToken[endToken.length - 1]) > -1 : endToken === void 0;
+    if (!strict) {
+      route += "(?:".concat(delimiterRe, "(?=").concat(endsWithRe, "))?");
+    }
+    if (!isEndDelimited) {
+      route += "(?=".concat(delimiterRe, "|").concat(endsWithRe, ")");
+    }
+  }
+  return new RegExp(route, flags(options));
+}
+__name(tokensToRegexp, "tokensToRegexp");
+function pathToRegexp(path, keys, options) {
+  if (path instanceof RegExp)
+    return regexpToRegexp(path, keys);
+  if (Array.isArray(path))
+    return arrayToRegexp(path, keys, options);
+  return stringToRegexp(path, keys, options);
+}
+__name(pathToRegexp, "pathToRegexp");
+
+// ../../../../AppData/Local/npm-cache/_npx/32026684e21afda6/node_modules/wrangler/templates/pages-template-worker.ts
+var escapeRegex = /[.+?^${}()|[\]\\]/g;
+function getOriginalPathPrefix(requestPath, normalizedPrefix) {
+  let end = 0;
+  for (let index = 0; index < normalizedPrefix.length; index++) {
+    end++;
+    if (normalizedPrefix[index] === "/") {
+      while (requestPath[end] === "/") {
+        end++;
+      }
+    }
+  }
+  return requestPath.slice(0, end);
+}
+__name(getOriginalPathPrefix, "getOriginalPathPrefix");
+function* executeRequest(request) {
+  const requestPath = new URL(request.url).pathname;
+  const normalizedRequestPath = requestPath.replace(/\/+/g, "/");
+  for (const route of [...routes].reverse()) {
+    if (route.method && route.method !== request.method) {
+      continue;
+    }
+    const routeMatcher = match(route.routePath.replace(escapeRegex, "\\$&"), {
+      end: false
+    });
+    const mountMatcher = match(route.mountPath.replace(escapeRegex, "\\$&"), {
+      end: false
+    });
+    const matchResult = routeMatcher(requestPath) || routeMatcher(normalizedRequestPath);
+    const originalMountMatch = mountMatcher(requestPath);
+    const mountMatchResult = originalMountMatch || mountMatcher(normalizedRequestPath);
+    if (matchResult && mountMatchResult) {
+      const path = originalMountMatch ? originalMountMatch.path : getOriginalPathPrefix(requestPath, mountMatchResult.path);
+      for (const handler of route.middlewares.flat()) {
+        yield {
+          handler,
+          params: matchResult.params,
+          path
+        };
+      }
+    }
+  }
+  for (const route of routes) {
+    if (route.method && route.method !== request.method) {
+      continue;
+    }
+    const routeMatcher = match(route.routePath.replace(escapeRegex, "\\$&"), {
+      end: true
+    });
+    const mountMatcher = match(route.mountPath.replace(escapeRegex, "\\$&"), {
+      end: false
+    });
+    const matchResult = routeMatcher(requestPath);
+    const mountMatchResult = mountMatcher(requestPath);
+    if (matchResult && mountMatchResult && route.modules.length) {
+      for (const handler of route.modules.flat()) {
+        yield {
+          handler,
+          params: matchResult.params,
+          path: matchResult.path
+        };
+      }
+      break;
+    }
+  }
+}
+__name(executeRequest, "executeRequest");
+var pages_template_worker_default = {
+  async fetch(originalRequest, env, workerContext) {
+    let request = originalRequest;
+    const handlerIterator = executeRequest(request);
+    let data = {};
+    let isFailOpen = false;
+    const next = /* @__PURE__ */ __name(async (input, init) => {
+      if (input !== void 0) {
+        let url = input;
+        if (typeof input === "string") {
+          url = new URL(input, request.url).toString();
+        }
+        request = new Request(url, init);
+      }
+      const result = handlerIterator.next();
+      if (result.done === false) {
+        const { handler, params, path } = result.value;
+        const context = {
+          request: new Request(request.clone()),
+          functionPath: path,
+          next,
+          params,
+          get data() {
+            return data;
+          },
+          set data(value) {
+            if (typeof value !== "object" || value === null) {
+              throw new Error("context.data must be an object");
+            }
+            data = value;
+          },
+          env,
+          waitUntil: workerContext.waitUntil.bind(workerContext),
+          passThroughOnException: /* @__PURE__ */ __name(() => {
+            isFailOpen = true;
+          }, "passThroughOnException")
+        };
+        const response = await handler(context);
+        if (!(response instanceof Response)) {
+          throw new Error("Your Pages function should return a Response");
+        }
+        return cloneResponse(response);
+      } else if ("ASSETS") {
+        const response = await env["ASSETS"].fetch(request);
+        return cloneResponse(response);
+      } else {
+        const response = await fetch(request);
+        return cloneResponse(response);
+      }
+    }, "next");
+    try {
+      return await next();
+    } catch (error) {
+      if (isFailOpen) {
+        const response = await env["ASSETS"].fetch(request);
+        return cloneResponse(response);
+      }
+      throw error;
+    }
+  }
+};
+var cloneResponse = /* @__PURE__ */ __name((response) => (
+  // https://fetch.spec.whatwg.org/#null-body-status
+  new Response(
+    [101, 204, 205, 304].includes(response.status) ? null : response.body,
+    response
+  )
+), "cloneResponse");
+export {
+  pages_template_worker_default as default
+};
+
+------formdata-undici-052155915904--

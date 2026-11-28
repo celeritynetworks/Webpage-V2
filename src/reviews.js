@@ -1,16 +1,12 @@
 // Reviews shown in the homepage carousel.
 //
-// HOW TO EDIT: replace each entry below with a real review from a learner or client
-// (with their permission). Delete `placeholder: true` from an entry once it holds a
-// real review - entries that still have it display a "Sample review" badge so they
-// are never mistaken for genuine feedback.
-//
-// Fields: quote (the review text), name, role (course or organisation).
+// HOW TO EDIT: each entry is one card. Change the text, add a new line, or delete a line.
+// Fields: quote (the review text), name, role (optional: course, organisation or title).
+// To show a "Sample review" badge on a draft card, add `placeholder: true` to that entry.
 export const reviews = [
-  { quote: 'Sample review: replace this with a real comment from a Data Analysis learner about what they gained from the course.', name: 'Learner name', role: 'Data Analysis', placeholder: true },
-  { quote: 'Sample review: replace this with a real comment from a Web Development learner about the projects they built.', name: 'Learner name', role: 'Web Development', placeholder: true },
-  { quote: 'Sample review: replace this with a real comment from a Digital Skills learner about how the training helped them.', name: 'Learner name', role: 'Digital Skills', placeholder: true },
-  { quote: 'Sample review: replace this with a real comment from a business or organisation we supported.', name: 'Client name', role: 'Business support', placeholder: true },
-  { quote: 'Sample review: replace this with a real comment about the onsite training experience in Abuja.', name: 'Learner name', role: 'Onsite training', placeholder: true },
-  { quote: 'Sample review: replace this with a real comment about the virtual learning experience.', name: 'Learner name', role: 'Virtual training', placeholder: true },
+  { quote: 'Celerity Networks is a place where dedication, patience and quality teaching truly stand out. The tutor gives his best to ensure that students understand what they are learning. My experience made data analysis worthwhile and helped me realise that nothing is impossible when you put in your best effort. The commitment to teaching and helping people grow is truly commendable.', name: 'Queendaline Ezinwa', role: 'Business Analytics \u00B7 Data Analyst / Virtual Assistant / Customer Services Representative' },
+  { quote: 'Celerity Networks demonstrates professionalism, attention to detail and a strong commitment to delivering quality services. The approach to interpreting complex data and turning it into actionable insights reflects a high level of expertise. The collaborative attitude and dedication to excellence make Celerity Networks highly recommended for data analytics training and professional services.', name: 'Tee', role: 'Student' },
+  { quote: 'Working with Celerity Networks on a project was a great experience. The team demonstrated excellent collaboration, a positive attitude and a strong commitment to achieving project goals. Their cheerful approach to work and competence in delivering results are truly commendable.', name: 'Celine', role: 'Student' },
+  { quote: "I am highly impressed by Celerity Networks' commitment to professionalism and quality service delivery. The dedication to ensuring that tasks are completed efficiently and to a high standard is commendable. Their positive attitude, reliability and strong work ethic make them a valuable partner for anyone seeking technology and data-related services. I highly recommend Celerity Networks.", name: 'Sarah', role: 'Student' },
+  { quote: 'Celerity Networks is committed to delivering quality work and meeting deadlines. The attention to detail, dedication and willingness to go the extra mile are impressive. Their commitment to excellence and timely delivery makes Celerity Networks a reliable organisation that I would gladly recommend to anyone seeking professional technology services.', name: 'Salmah', role: 'Student' },
 ];
