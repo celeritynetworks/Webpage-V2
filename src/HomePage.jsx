@@ -94,7 +94,7 @@ export default function HomePage({ courses, services, coursePricing, cohortTime,
 
     <main>
       <section className="cnh-hero" id="home"><div className="cnh-hero-grid" aria-hidden="true"></div><div className="cnh-container cnh-hero-inner">
-        <span className="cnh-pill"><span></span>250+ learners trained</span>
+        <span className="cnh-pill"><span></span>Tech training academy in Abuja</span>
         <h1>Build skills. <em>Build solutions.</em> Move forward.</h1>
         <p className="cnh-lead">We help individuals gain practical technology skills and help businesses put digital tools to work, with onsite training in Abuja and virtual learning.</p>
         <div className="cnh-actions"><a className="cnh-btn cnh-btn-primary" href="#training">Explore our training <ArrowUpRight size={18} /></a><a className="cnh-btn cnh-btn-secondary" href="/register">Register as a student</a><a className="cnh-btn cnh-btn-secondary" href="/what-we-do">Our services</a></div>

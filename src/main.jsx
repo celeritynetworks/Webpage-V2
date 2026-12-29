@@ -13,6 +13,7 @@ import SupportChatbot from './SupportChatbot';
 import './celerity-design-system.css';
 import { AboutPage, WhatWeDoPage } from './CorporatePages';
 import HomePage from './HomePage';
+import { applySeo } from './seo';
 
 const phoneDisplay = '09025476588';
 const whatsappLink = '#support-chat';
@@ -117,5 +118,7 @@ function App() {
   if (selectedCourse) return <CourseDetail course={selectedCourse}/>;
   return <HomePage courses={courses} services={services} coursePricing={coursePricing} cohortTime={cohortTime} whatsappLink={whatsappLink} phoneDisplay={phoneDisplay}/>;
 }
+
+applySeo(window.location.pathname);
 
 createRoot(document.getElementById('root')).render(<React.StrictMode><><App/><SupportChatbot/></></React.StrictMode>);
